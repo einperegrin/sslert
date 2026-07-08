@@ -144,6 +144,11 @@ server {
     # Security headers (mirror the in-container nginx, but here they
     # apply to the TLS hop — the in-container headers are still present
     # on the proxied response and nginx will merge them).
+    #
+    # NOTE: includeSubDomains enforces HTTPS on ALL subdomains of
+    # sslert.com. If the neighbouring project runs on a subdomain of
+    # the same root domain, it will also be forced to HTTPS. Remove
+    # includeSubDomains if that is a problem.
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-Frame-Options "DENY" always;
@@ -159,10 +164,6 @@ server {
         proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Authorization     $http_authorization;
-
-        # WebSocket support (not currently used, but future-proof)
-        proxy_set_header Upgrade    $http_upgrade;
-        proxy_set_header Connection "upgrade";
 
         # Don't buffer SSE / streaming responses
         proxy_buffering off;
@@ -221,18 +222,16 @@ SQLite lives in the `sslert-data` Docker volume. Back it up daily:
 
 ```bash
 # One-off backup
-docker compose exec api npm run backup:create
-# → writes ./sslert-backup-YYYYMMDD-HHMMSS.tar.gz inside the container
-
-# Copy it out
-docker compose cp api:/app/sslert-backup-*.tar.gz /opt/backups/
+docker compose exec -T api npm run backup:create -- /tmp/backup.tar.gz
+docker compose cp api:/tmp/backup.tar.gz /opt/backups/sslert-$(date +%Y%m%d-%H%M%S).tar.gz
+docker compose exec -T api rm /tmp/backup.tar.gz
 ```
 
 ### Cron job (add to `crontab -e`)
 
 ```bash
 # Daily SSLert backup at 4:00 AM
-0 4 * * * cd /opt/sslert && docker compose exec -T api npm run backup:create && docker compose cp api:/app/sslert-backup-*.tar.gz /opt/backups/ && docker compose exec -T api rm /app/sslert-backup-*.tar.gz
+0 4 * * * cd /opt/sslert && docker compose exec -T api npm run backup:create -- /tmp/backup.tar.gz && docker compose cp api:/tmp/backup.tar.gz /opt/backups/sslert-$(date +\%Y\%m\%d).tar.gz && docker compose exec -T api rm /tmp/backup.tar.gz
 ```
 
 > Consider also off-site replication (`rsync` / `rclone` to S3/B2) for
@@ -250,7 +249,7 @@ docker compose cp api:/app/sslert-backup-*.tar.gz /opt/backups/
 | **Disk exhaustion** | SQLite is a single file in a named volume. No log files grow indefinitely — logs go to `docker logs` (rotate via Docker's `json-file` log driver). |
 | **Network isolation** | Docker's default bridge network. SSLert's internal api ↔ web traffic stays on the Docker bridge, invisible to the host network. |
 | **Process isolation** | Containers run with `cap_drop: ALL`, `no-new-privileges`, read-only rootfs. No host PID namespace sharing. |
-| **Log rotation** | Add to `/etc/docker/daemon.json` if not already: `{"log-driver": "json-file", "log-opts": {"max-size": "10m", "max-file": "3"}}` |
+| **Log rotation** | Per-container `logging` config in `docker-compose.override.yml` (`max-size: 10m`, `max-file: 3`). Self-contained — does not touch the global Docker daemon config. |
 
 ---
 

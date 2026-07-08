@@ -12,8 +12,9 @@
 #   2. Adds memory limits so a runaway api or nginx worker can
 #      never OOM-kill the host or a neighbouring project.
 #
-#   3. Sets a dedicated project name so container/volume/network
-#      names never collide with another stack on the same host.
+#   3. Per-container log rotation so SSLert's logs never fill the
+#      disk — without touching the global Docker daemon config (which
+#      would also affect the neighbouring project).
 #
 # If you need a different WEB_PORT (e.g. 5173 is taken by another
 # project), set it in .env — the override picks it up automatically.
@@ -25,6 +26,11 @@ services:
     # Prefer killing this container over critical host processes
     # under memory pressure.
     oom_score_adj: 500
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   web:
     ports:
@@ -32,3 +38,8 @@ services:
     mem_limit: 128m
     mem_reservation: 32m
     oom_score_adj: 500
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
