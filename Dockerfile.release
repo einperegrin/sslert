@@ -133,7 +133,10 @@ RUN chmod 0755 /usr/local/bin/api-entrypoint.sh \
     # does the same thing, so the existing api Dockerfile's behaviour
     # works there too. We diverge here because the combined image
     # needs the ESM resolver to find deps from /app/dist.
-    && npm ci --omit=dev --no-audit --no-fund --workspaces --include-workspace-root \
+    # --ignore-scripts: better-sqlite3 ships prebuilt binaries for linux
+    # x64/arm64 (glibc + musl); npm 11 would otherwise run `node-gyp rebuild`
+    # despite its "gypfile": false, which needs python/g++ we don't install.
+    && npm ci --omit=dev --no-audit --no-fund --ignore-scripts --workspaces --include-workspace-root \
     && chown -R root:root /app/node_modules \
     && chmod -R a+rX /app/dist /app/packages /app/package.json /app/package-lock.json /app/node_modules \
     && npm cache clean --force

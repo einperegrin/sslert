@@ -52,8 +52,11 @@ COPY --from=build --chown=root:root      /app/package.json                     .
 COPY --from=build --chown=root:root      /app/package-lock.json                ./package-lock.json
 COPY --from=build --chown=sslert:sslert /app/packages/api/src/db/migrations   ./dist/db/migrations
 
+# --ignore-scripts: better-sqlite3 ships prebuilt binaries for linux
+# x64/arm64 (glibc + musl); npm 11 would otherwise run `node-gyp rebuild`
+# despite its "gypfile": false, which needs python/g++ we don't install.
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh \
-    && cd /app/packages/api && npm ci --omit=dev --no-audit --no-fund \
+    && cd /app/packages/api && npm ci --omit=dev --no-audit --no-fund --ignore-scripts \
     && chown -R root:root /app/node_modules \
     && chmod -R a+rX /app/dist /app/packages /app/package.json /app/package-lock.json /app/node_modules \
     && npm cache clean --force
