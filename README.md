@@ -108,8 +108,18 @@ Every domain can have any combination of channels. Missing config = silently ski
 | ≤ 7 | `urgent` | Expires in 7 days |
 | ≤ 1 | `critical` | EXPIRES TOMORROW |
 | ≤ 0 | `emergency` | CERTIFICATE / DOMAIN EXPIRED |
+| any (check failed) | `check_failed` | CHECK FAILED (`<error>`) |
 
-Dedup: at most one alert per (domain, source, channel, level) per 24 hours.
+`check_failed` fires when a check fails for any reason other than expiry:
+untrusted chain or self-signed certificate (`self_signed`,
+`untrusted_chain`), hostname mismatch (`hostname_mismatch`), a
+not-yet-valid certificate, or an unreachable host (`connection_refused`,
+`dns_not_found`, timeout, …). It is deduplicated separately from the
+expiry levels.
+
+Dedup: at most one *delivered* alert per (domain, source, channel, level)
+per 24 hours. Failed deliveries do not count, so they are retried on the
+next check.
 
 ### Webhook payload
 
@@ -123,6 +133,23 @@ Dedup: at most one alert per (domain, source, channel, level) per 24 hours.
   "text": "…"
 }
 ```
+
+When the channel has a signing `secret`, each delivery carries
+`X-SSLert-Timestamp` (unix seconds) and
+`X-SSLert-Signature: sha256=<hex>`, where the signature is
+`HMAC-SHA256(secret, "<timestamp>.<raw body>")`. Verify it with a
+constant-time compare and reject timestamps older than a few minutes to
+block replays:
+
+```js
+const expected = "sha256=" + crypto.createHmac("sha256", secret)
+  .update(`${req.headers["x-sslert-timestamp"]}.${rawBody}`).digest("hex");
+```
+
+Channel credentials (`secret`, Telegram `botToken`) are write-only: the API
+never returns them, it lists the ones that are set in `secretFields`.
+Omitting them on update keeps the stored value; send `null` to remove one.
+Webhook / Slack / ntfy deliveries do not follow HTTP redirects.
 
 ## 🔌 API
 
@@ -290,9 +317,12 @@ docker compose up -d
 npm install          # workspace install (api + web)
 npm run dev:api      # http://localhost:3000
 npm run dev:web      # http://localhost:5173
-npm test             # vitest in both packages
+npm test             # vitest in both packages (offline: DNS is faked)
+npm run test:network --workspace=@sslert/api   # live checks against SSL.com test hosts
 npm run typecheck    # tsc --noEmit in both packages
 ```
+
+Requires Node.js ≥ 22.19 (the Docker images use Node 24 LTS).
 
 The web dev server proxies `/api/*` to `http://localhost:3000` by default. Override with `VITE_API_URL`.
 
@@ -300,7 +330,7 @@ The web dev server proxies `/api/*` to `http://localhost:3000` by default. Overr
 
 | Layer | Tech |
 |-------|------|
-| API | Node 22 + [Hono](https://hono.dev/) + [better-sqlite3](https://github.com/WiseLibs/better-sqlite3) + [Drizzle ORM](https://orm.drizzle.team/) |
+| API | Node 24 + [Hono](https://hono.dev/) + [better-sqlite3](https://github.com/WiseLibs/better-sqlite3) + [Drizzle ORM](https://orm.drizzle.team/) |
 | Scheduler | [node-cron](https://github.com/node-cron/node-cron) |
 | SSL check | `node:tls` (built-in, zero deps) |
 | Domain expiry | RDAP bootstrap + plain TCP WHOIS (no extra deps) |

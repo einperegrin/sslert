@@ -6,6 +6,67 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+- **Certificate trust is now actually validated.** Untrusted chains,
+  self-signed certificates and hostname mismatches were reported as
+  valid because the checker never looked at the TLS verification result.
+  They are now `valid: false` with `self_signed` / `untrusted_chain` /
+  `hostname_mismatch` errors (cert metadata is still recorded).
+- **Rate limiter bypass fixed.** The limiter keyed on the leftmost
+  `X-Forwarded-For` entry, which the client controls; it now uses the
+  socket peer, or nginx's `X-Real-IP` when the peer is the local proxy.
+- **SSRF hardening for alert channels.** Webhook / Slack / ntfy requests
+  no longer follow redirects, and the private-address check is re-applied
+  to the addresses actually connected to (DNS-rebinding defence).
+- **Channel credentials are write-only.** `secret` and Telegram
+  `botToken` are no longer returned by the channels API (see
+  `secretFields`); the synthetic default-email row no longer exposes
+  `ALERT_EMAIL_TO`.
+- The process now refuses to start with `AUTH_DISABLED=1` and
+  `NODE_ENV=production` (previously every API call returned 500).
+- Dependencies: 25 `npm audit` findings → 0.
+
+### Changed
+- **BREAKING (webhook receivers):** the HMAC signature now covers
+  `"<timestamp>.<raw body>"` instead of the body alone, so a receiver that
+  checks `X-SSLert-Timestamp` gets real replay protection. Update your
+  verification code (see README → Webhook payload).
+- `PATCH /api/domains/:id/channels/:id` merges `config` (omitted keys are
+  kept, `null` removes a key) instead of replacing it.
+- Domain-expiry lookups query the registrable domain
+  (`api.example.co.uk` → `example.co.uk`, Public Suffix List) instead of
+  the full hostname, which failed for every subdomain.
+- Node.js ≥ 22.19 required; Docker images moved to Node 24 LTS and nginx
+  1.30 (stable).
+- Upgraded: zod 4, drizzle-orm 0.45, better-sqlite3 13, node-cron 4,
+  resend 6, @hono/node-server 2, hono 4.13, vite 8, vitest 5,
+  TypeScript 7, React 19.3 and the rest of the frontend toolchain,
+  GitHub Actions to current releases. `@hono/zod-openapi` replaced by a
+  direct dependency on `@asteasolutions/zod-to-openapi`; unused
+  `drizzle-kit` removed.
+
+### Added
+- `check_failed` alert level: non-expiry check failures (untrusted /
+  mismatched certificate, unreachable host) now alert.
+- `npm run test:network` (API workspace) for the live SSL.com checks;
+  the default test run no longer needs network access.
+
+### Fixed
+- Alert dedup window no longer slides forever (deduped attempts were
+  stored and re-armed the 24 h window on every check), and failed
+  deliveries are retried instead of being suppressed for 24 h.
+- Prometheus: `sslert_http_requests_total` is labelled with the matched
+  route (was always `/api/*`); removed a request-duration middleware that
+  never ran.
+- `npm run db:migrate` works again (it used drizzle-kit's migrator, which
+  needs a journal this project never had).
+- Graceful shutdown is bounded (idle keep-alive connections could block
+  exit forever).
+- E2E harness: `vite preview` was started from the repo root (404), the
+  `SSLERT_E2E_WEB` variable was never set, and the spawned servers were
+  never stopped.
+- Route modules no longer open the real database at import time.
+
 ## [0.4.1] - 2026-06-18
 
 Full code-review pass over v0.4.0. Every change below closes at least one

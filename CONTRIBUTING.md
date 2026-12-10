@@ -97,7 +97,9 @@ npm run dev:web      # http://localhost:5173
 ### Running tests
 
 ```bash
-npm test              # vitest in the api workspace (web has no test suite yet)
+npm test              # vitest in both workspaces; runs offline (DNS is faked)
+npm run test:network --workspace=@sslert/api   # opt-in live TLS checks (SSL.com test hosts)
+npm run test:e2e      # Playwright end-to-end suite (run `npm run build` first; needs network)
 npm run typecheck     # tsc --noEmit in both packages
 ```
 
