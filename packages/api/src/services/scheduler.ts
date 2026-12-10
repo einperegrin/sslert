@@ -96,7 +96,7 @@ function setSchedulerState(db: DB, key: string, value: string): void {
 export async function tickChecks(
   db: DB = getDb(),
   options: {
-    rejectUnauthorized?: boolean;
+    ca?: string | string[];
     timeoutMs?: number;
     concurrency?: number;
   } = {}
@@ -151,7 +151,7 @@ export async function tickChecks(
 
 export function startScheduler(
   db: DB = getDb(),
-  options: { rejectUnauthorized?: boolean; timeoutMs?: number } = {}
+  options: { ca?: string | string[]; timeoutMs?: number } = {}
 ): { task: ScheduledTask; intervalMinutes: number; expression: string } {
   if (task) {
     return {

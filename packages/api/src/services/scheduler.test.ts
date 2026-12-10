@@ -81,7 +81,7 @@ describe("cron firing", () => {
       .values({ hostname: "127.0.0.1", port: serverPort + 1, enabled: false })
       .run();
 
-    const result = await tickChecks(db, { rejectUnauthorized: false });
+    const result = await tickChecks(db, { ca: server.cert });
     expect(result.ran).toBe(1);
 
     const rows = db.select().from(checks).all();
@@ -122,7 +122,7 @@ describe("cron firing", () => {
       .values({ hostname: "localhost", port: serverPort, enabled: true })
       .run();
 
-    const result = await tickChecks(db, { rejectUnauthorized: false });
+    const result = await tickChecks(db, { ca: server.cert });
     expect(result.ran).toBe(1);
   });
 });

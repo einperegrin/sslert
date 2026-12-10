@@ -3,16 +3,14 @@
  *
  * Uses `rate-limiter-flexible`'s in-memory backend — single-instance
  * self-hosted, so we don't need a distributed store. The limiter is
- * keyed by client IP; behind the bundled nginx the `X-Forwarded-For`
- * header is the real source, so we read it first and fall back to
- * `c.req.header("x-real-ip")` / the literal string "unknown".
+ * keyed by client IP (see `clientIp`): the socket peer address, or —
+ * only when that peer is a loopback/private address, i.e. our own
+ * nginx — the `X-Real-IP` header nginx sets from `$remote_addr`.
  *
- * Note: we deliberately do NOT read the raw socket remote address
- * here — Hono's request abstraction doesn't expose it, and in our
- * nginx-fronted deploy the socket peer is the proxy, not the real
- * client. (Copilot review: rate-limit.ts:10 — "the module comment
- * says the IP extraction falls back to ... the remote address" —
- * the comment is now accurate.)
+ * The leftmost `X-Forwarded-For` entry is NOT used: nginx appends to
+ * that header (`$proxy_add_x_forwarded_for`), so its leftmost value is
+ * whatever the client sent and a rotating fake value bypassed the
+ * limiter entirely.
  *
  * Defaults: 100 req/min per IP. Configurable via
  * `RATE_LIMIT_PER_MINUTE` env var. The /health/* and /metrics paths
@@ -27,10 +25,12 @@
  *     dashboard's "top error endpoints" panel catches rate-limited
  *     routes).
  */
-import type { MiddlewareHandler } from "hono";
+import type { Context, MiddlewareHandler } from "hono";
+import { getConnInfo } from "@hono/node-server/conninfo";
 import { RateLimiterMemory } from "rate-limiter-flexible";
 import { logger } from "../services/logger.js";
 import {
+  httpRequestDurationSeconds,
   httpRequestsTotal,
   rateLimitHitsTotal,
 } from "../lib/metrics.js";
@@ -61,20 +61,40 @@ export function __resetRateLimiterForTests(): void {
   limiter = null;
 }
 
+/** Loopback / RFC 1918 / ULA peers — i.e. a reverse proxy we run ourselves. */
+function isTrustedProxyPeer(addr: string): boolean {
+  const a = addr.toLowerCase().replace(/^::ffff:/, "");
+  return (
+    a === "::1" ||
+    /^127\./.test(a) ||
+    /^10\./.test(a) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(a) ||
+    /^192\.168\./.test(a) ||
+    a.startsWith("fc") ||
+    a.startsWith("fd")
+  );
+}
+
 /**
- * Extract the real client IP. Behind the bundled nginx the connection
- * remote address is the proxy, so X-Forwarded-For is the only useful
- * signal. The leftmost entry is the original client.
+ * Extract the client IP used as the rate-limit key.
+ *
+ * - Socket peer is public → that is the client; proxy headers are
+ *   ignored (they would be client-controlled).
+ * - Socket peer is loopback/private → we are behind the bundled nginx,
+ *   which overwrites `X-Real-IP` with `$remote_addr`; trust it.
+ * - No socket info (e.g. `app.request()` in tests) → `X-Real-IP` or
+ *   "unknown".
  */
-function clientIp(c: { req: { header: (name: string) => string | undefined } }): string {
-  const xff = c.req.header("x-forwarded-for");
-  if (xff) {
-    const first = xff.split(",")[0]?.trim();
-    if (first) return first;
+export function clientIp(c: Context): string {
+  let peer: string | undefined;
+  try {
+    peer = getConnInfo(c).remote.address;
+  } catch {
+    peer = undefined;
   }
-  const xri = c.req.header("x-real-ip");
-  if (xri) return xri.trim();
-  return "unknown";
+  const xri = c.req.header("x-real-ip")?.trim();
+  if (peer && !isTrustedProxyPeer(peer)) return peer;
+  return xri || peer || "unknown";
 }
 
 /**
@@ -84,15 +104,18 @@ function clientIp(c: { req: { header: (name: string) => string | undefined } }):
  * `/api/domains/42` and `/api/domains/7` calls into a single series
  * `/api/domains/:id` so cardinality stays bounded.
  *
- * Hono exposes the matched route at `c.req.routePath`. If a request
- * 404s before route matching (e.g. /api/unknown), `routePath` is
- * `undefined` — fall back to `c.req.path` and clip to the first two
- * URL segments to keep cardinality bounded anyway.
+ * Hono exposes the matched route at `c.req.routePath` — but only once
+ * routing has run, so this must be read AFTER `await next()` (before
+ * it, it is this middleware's own pattern, `/api/*`). Unmatched
+ * requests keep `/api/*`, which is bounded. For 429s (handler never
+ * ran) we bucket the literal path to its first two segments.
  */
-function pathLabel(c: { req: { routePath?: string; path: string } }): string {
+function routeLabel(c: Context): string {
   const rp = c.req.routePath;
-  if (rp && typeof rp === "string" && rp.length > 0) return rp;
-  // Fallback for unmatched routes. Bucket to keep cardinality low.
+  return rp && rp.length > 0 ? rp : bucketedPath(c);
+}
+
+function bucketedPath(c: Context): string {
   const segs = c.req.path.split("/").filter(Boolean);
   if (segs.length <= 2) return c.req.path;
   return "/" + segs.slice(0, 2).join("/") + "/*";
@@ -112,9 +135,7 @@ export function createRateLimitMiddleware(): MiddlewareHandler {
     // AUTH_DISABLED dev mode is a special case; we still rate-limit
     // to keep dev behaviour close to prod.
     const ip = clientIp(c);
-    const path = pathLabel(c);
     const method = c.req.method;
-    let status = 200;
     try {
       await getLimiter().consume(ip, 1);
     } catch (rej) {
@@ -127,31 +148,24 @@ export function createRateLimitMiddleware(): MiddlewareHandler {
       const retryAfterSec = Math.max(1, Math.ceil(msBeforeNext / 1000));
       logger.warn({ ip, path: c.req.path, retryAfterSec }, "rate limit exceeded");
       c.header("Retry-After", String(retryAfterSec));
+      const path = bucketedPath(c);
       rateLimitHitsTotal.inc({ path });
-      status = 429;
       httpRequestsTotal.inc({ method, path, status: "429" });
       return c.json(
         { error: "Too many requests", retryAfter: retryAfterSec },
         429
       );
     }
+    let status = 500;
     try {
       await next();
       status = c.res?.status ?? 200;
     } finally {
-      // Record the request counter AFTER the handler so we see the
-      // real status code (Hono sets it on `c.res` by the time the
-      // `await next()` resolves). Falling back to 200 if not set.
-      const statusStr = String(status);
-      httpRequestsTotal.inc({ method, path, status: statusStr });
-      // Cheap duration observation — re-use the existing histogram.
-      // (httpRequestDurationSeconds is registered in lib/metrics.ts
-      // with labels {result, method}; v0.4 keeps the existing label
-      // set so we don't break scrapers.)
+      // Recorded after the handler so both the real status code and the
+      // matched route template are known.
+      const path = routeLabel(c);
+      httpRequestsTotal.inc({ method, path, status: String(status) });
       const elapsedSec = Number(process.hrtime.bigint() - start) / 1e9;
-      // We import lazily to avoid a circular import in tests that
-      // reset module state.
-      const { httpRequestDurationSeconds } = await import("../lib/metrics.js");
       httpRequestDurationSeconds.observe(
         { result: status >= 500 ? "error" : status >= 400 ? "client_error" : "ok", method },
         elapsedSec

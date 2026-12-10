@@ -1,8 +1,11 @@
 /**
  * URL guard tests. Closes H-1 (channel URL hardening).
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { validateWebhookUrl } from "./url-guard.js";
+
+// Unit tests must not depend on real DNS.
+vi.mock("node:dns/promises", () => import("../test/fake-dns.js"));
 
 describe("validateWebhookUrl", () => {
   const saved = process.env.ALLOW_PRIVATE_HOSTS;
@@ -83,5 +86,29 @@ describe("validateWebhookUrl", () => {
     process.env.ALLOW_PRIVATE_HOSTS = "1";
     const res = await validateWebhookUrl("https://10.0.0.5/api/alert");
     expect(res.ok).toBe(true);
+  });
+});
+
+describe("pinned DNS lookup (rebinding defence)", () => {
+  it("refuses a hostname that resolves to a loopback address at connect time", async () => {
+    delete process.env.ALLOW_PRIVATE_HOSTS;
+    const { __guardedLookupForTests } = await import("./url-guard.js");
+    const err = await new Promise<NodeJS.ErrnoException | null>((resolve) =>
+      __guardedLookupForTests("localhost", { all: true }, (e) => resolve(e))
+    );
+    expect(err?.code).toBe("ESSRF");
+  });
+
+  it("lets private addresses through when ALLOW_PRIVATE_HOSTS=1", async () => {
+    process.env.ALLOW_PRIVATE_HOSTS = "1";
+    try {
+      const { __guardedLookupForTests } = await import("./url-guard.js");
+      const addr = await new Promise<unknown>((resolve, reject) =>
+        __guardedLookupForTests("localhost", {}, (e, a) => (e ? reject(e) : resolve(a)))
+      );
+      expect(typeof addr).toBe("string");
+    } finally {
+      delete process.env.ALLOW_PRIVATE_HOSTS;
+    }
   });
 });

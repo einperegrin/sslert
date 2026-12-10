@@ -35,7 +35,12 @@ export type CheckResult =
 
 export interface CheckOptions {
   timeoutMs?: number;
-  rejectUnauthorized?: boolean;
+  /**
+   * Extra trust anchors (PEM). When set, REPLACES Node's default root
+   * store for this connection — intended for tests and for operators
+   * monitoring hosts signed by a private CA.
+   */
+  ca?: string | string[];
 }
 
 function computeDaysRemaining(notAfter: Date): number {
@@ -70,7 +75,15 @@ function classifyError(err: unknown): string {
   if (code === "CERT_HAS_EXPIRED") return "cert_expired";
   if (code === "DEPTH_ZERO_SELF_SIGNED_CERT" || code === "SELF_SIGNED_CERT_IN_CHAIN")
     return "self_signed";
-  if (code === "UNABLE_TO_VERIFY_LEAF_SIGNATURE") return "untrusted_chain";
+  if (
+    code === "UNABLE_TO_VERIFY_LEAF_SIGNATURE" ||
+    code === "UNABLE_TO_GET_ISSUER_CERT" ||
+    code === "UNABLE_TO_GET_ISSUER_CERT_LOCALLY" ||
+    code === "CERT_UNTRUSTED" ||
+    code === "CERT_SIGNATURE_FAILURE"
+  )
+    return "untrusted_chain";
+  if (code === "CERT_REVOKED") return "cert_revoked";
   if (code === "ERR_TLS_CERT_ALTNAME_INVALID") return "hostname_mismatch";
   // Fallback: short non-PII prefix of the message so the operator can
   // still diagnose from the dashboard without exposing internals.
@@ -153,7 +166,11 @@ export function checkSSL(
       hostname,
       {
         servername: hostname,
-        rejectUnauthorized: opts.rejectUnauthorized ?? false,
+        // Never abort the handshake: we want the peer cert even when it
+        // is untrusted, and we read the trust verdict from
+        // `socket.authorized` afterwards.
+        rejectUnauthorized: false,
+        ...(opts.ca ? { ca: opts.ca } : {}),
       },
       () => {
         try {
@@ -195,16 +212,15 @@ export function checkSSL(
           const notAfterMs = meta.notAfter ? new Date(meta.notAfter).getTime() : NaN;
           const isExpired = !Number.isNaN(notAfterMs) && notAfterMs < now;
           const isNotYetValid = !Number.isNaN(notBeforeMs) && notBeforeMs > now;
-          // TLSSocket exposes `.authorized` for chain trust when
-          // `rejectUnauthorized: true` was used. When `false`, this is
-          // always true — so we honour the explicit override but
-          // otherwise infer trust from the absence of common errors
-          // (the test-tls-server uses self-signed certs, so we can't
-          // just blanket trust `.authorized`).
-          const explicitlyReject = opts.rejectUnauthorized === true;
-          const chainTrusted = explicitlyReject
-            ? (socket as unknown as { authorized?: boolean }).authorized === true
-            : true;
+          // Chain trust + hostname verification. With
+          // `rejectUnauthorized: false` Node still runs full chain
+          // validation and `checkServerIdentity`, and reports the
+          // outcome on `socket.authorized` / `socket.authorizationError`
+          // instead of aborting the handshake. Expiry is handled above
+          // (so expired certs keep the more specific `cert_expired`).
+          const authError = socket.authorized
+            ? null
+            : socket.authorizationError ?? "untrusted_chain";
 
           if (isExpired) {
             finish(failWithCert(meta, "cert_expired"));
@@ -214,8 +230,12 @@ export function checkSSL(
             finish(failWithCert(meta, "cert_not_yet_valid"));
             return;
           }
-          if (!chainTrusted) {
-            finish(failWithCert(meta, "untrusted_chain"));
+          if (authError) {
+            const code =
+              typeof authError === "string"
+                ? authError
+                : (authError as { code?: string }).code ?? authError.message;
+            finish(failWithCert(meta, classifyError({ code, message: String(code) })));
             return;
           }
 

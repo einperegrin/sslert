@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { extractWhoisExpiry } from "./whois.js";
+import { extractWhoisExpiry, lookupDomainExpiry, registrableDomain } from "./whois.js";
 
 describe("extractWhoisExpiry", () => {
   it("parses registry expiry date", () => {
@@ -50,5 +50,21 @@ Domain: example.com
     const text = "Domain: example.com\nRegistrar: MarkMonitor Inc.\n";
     const r = extractWhoisExpiry(text);
     expect(r.registrar).toBe("MarkMonitor Inc.");
+  });
+});
+
+describe("registrableDomain", () => {
+  it("strips subdomains down to the registered domain (PSL-aware)", () => {
+    expect(registrableDomain("api.example.com")).toBe("example.com");
+    expect(registrableDomain("a.b.example.co.uk")).toBe("example.co.uk");
+    expect(registrableDomain("example.com")).toBe("example.com");
+  });
+  it("returns null for IPs and bare public suffixes", () => {
+    expect(registrableDomain("93.184.215.14")).toBeNull();
+    expect(registrableDomain("co.uk")).toBeNull();
+  });
+  it("lookupDomainExpiry short-circuits for an IP without network I/O", async () => {
+    const r = await lookupDomainExpiry("93.184.215.14");
+    expect(r.error).toMatch(/registrable/i);
   });
 });

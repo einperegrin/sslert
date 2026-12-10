@@ -4,10 +4,9 @@
  * These tests exercise the real `checkSSL()` against live, public
  * SSL.com endpoints that have a known status (valid / expired /
  * revoked). They are SEPARATE from the unit tests in checker.test.ts
- * (which use a local `test-tls-server`) so they can be skipped in CI
- * when network is unavailable.
- *
- * Skip via env var: `SKIP_NETWORK_TESTS=1`.
+ * (which use a local `test-tls-server`) and are OPT-IN, so the default
+ * `npm test` works offline: `npm run test:network` (sets
+ * `RUN_NETWORK_TESTS=1`). CI runs them as a separate step.
  *
  * Reference: https://www.ssl.com/sample-test-domains/
  * (The SSL.com sample-certificate page documents these endpoints as
@@ -16,7 +15,7 @@
 import { describe, expect, it } from "vitest";
 import { checkSSL } from "./checker.js";
 
-const skipNetwork = process.env.SKIP_NETWORK_TESTS === "1";
+const skipNetwork = process.env.RUN_NETWORK_TESTS !== "1";
 
 const VALID_DOMAINS = [
   "test-ev-rsa.ssl.com",
@@ -46,8 +45,7 @@ describe.skipIf(skipNetwork)("checkSSL against SSL.com test domains (network)", 
     it("returns valid=true, daysRemaining>0, populated issuer", async () => {
       const r = await checkSSL(domain, 443, {
         timeoutMs: NETWORK_TIMEOUT_MS,
-        rejectUnauthorized: false,
-      });
+              });
       expect(r.error).toBeNull();
       expect(r.valid).toBe(true);
       expect(r.daysRemaining).not.toBeNull();
@@ -69,8 +67,7 @@ describe.skipIf(skipNetwork)("checkSSL against SSL.com test domains (network)", 
     it("returns valid=false, error=cert_expired, daysRemaining<=0", async () => {
       const r = await checkSSL(domain, 443, {
         timeoutMs: NETWORK_TIMEOUT_MS,
-        rejectUnauthorized: false,
-      });
+              });
       expect(r.valid).toBe(false);
       expect(r.error).toBe("cert_expired");
       expect(r.daysRemaining).not.toBeNull();
@@ -98,8 +95,7 @@ describe.skipIf(skipNetwork)("checkSSL against SSL.com test domains (network)", 
       async () => {
         const r = await checkSSL(domain, 443, {
           timeoutMs: NETWORK_TIMEOUT_MS,
-          rejectUnauthorized: false,
-        });
+                  });
         // The cert itself is not expired, so the TLS layer is happy.
         expect(r.daysRemaining).not.toBeNull();
         expect(r.daysRemaining ?? 0).toBeGreaterThan(0);

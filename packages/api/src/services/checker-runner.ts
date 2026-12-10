@@ -46,7 +46,7 @@ export interface RunCheckOutcome {
 }
 
 export interface RunCheckOptions {
-  rejectUnauthorized?: boolean;
+  ca?: string | string[];
   timeoutMs?: number;
   skipWhois?: boolean;
   /**
@@ -77,7 +77,7 @@ export async function runCheckForDomain(
   let result: Awaited<ReturnType<typeof checkSSL>>;
   try {
     result = await checkSSL(hostname, port, {
-      rejectUnauthorized: options.rejectUnauthorized,
+      ca: options.ca,
       timeoutMs: options.timeoutMs,
     });
   } catch (err) {
@@ -163,6 +163,7 @@ export async function runCheckForDomain(
       checkId,
       domainId,
       certDaysRemaining: result.daysRemaining,
+      certError: result.error,
       domainDaysRemaining: whois?.daysRemaining ?? null,
       db,
     });

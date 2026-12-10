@@ -14,13 +14,13 @@
  */
 import { Hono } from "hono";
 import { z } from "zod";
-import { type DB, getDb } from "../db/index.js";
+import type { DB } from "../db/index.js";
 import { queryAudit, type AuditQuery } from "../services/audit.js";
 import { openApiRegistry } from "../openapi/registry.js";
 import { auditLogRowSchema } from "../openapi/schemas.js";
 import { toIsoString } from "../lib/datetime.js";
 
-export function createAuditLogRouter(db: DB = getDb()): Hono {
+export function createAuditLogRouter(db: DB): Hono {
   const app = new Hono();
 
   // /api/audit-log — read-only listing of the `audit_log` table.
@@ -114,4 +114,3 @@ export function createAuditLogRouter(db: DB = getDb()): Hono {
   return app;
 }
 
-export const auditLogRouter = createAuditLogRouter();

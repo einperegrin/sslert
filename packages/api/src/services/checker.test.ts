@@ -19,9 +19,10 @@ describe("checkSSL", () => {
   it("returns days_remaining for a valid cert", async () => {
     const r = await checkSSL("localhost", server.port, {
       timeoutMs: 5000,
-      rejectUnauthorized: false,
+      ca: server.cert,
     });
     expect(r.error).toBeNull();
+    expect(r.valid).toBe(true);
     expect(r.daysRemaining).not.toBeNull();
     expect(r.daysRemaining ?? 0).toBeGreaterThan(0);
     expect(r.notAfter).toBeTruthy();
@@ -41,7 +42,6 @@ describe("checkSSL", () => {
   it("returns days_remaining <= 0 AND cert_expired error for an expired cert", async () => {
     const r = await checkSSL("localhost", expiredServer.port, {
       timeoutMs: 5000,
-      rejectUnauthorized: false,
     });
     expect(r.valid).toBe(false);
     expect(r.error).toBe("cert_expired");
@@ -52,6 +52,27 @@ describe("checkSSL", () => {
     // Issuer must be populated (the test server is a self-signed
     // CA, so the cert does have an issuer field).
     expect(r.issuer).toBeTruthy();
+  }, 15000);
+
+  // A self-signed cert that is NOT in the trust store must be reported
+  // as invalid, while still exposing the cert metadata.
+  it("reports an untrusted self-signed cert as invalid", async () => {
+    const r = await checkSSL("localhost", server.port, { timeoutMs: 5000 });
+    expect(r.valid).toBe(false);
+    expect(r.error).toBe("self_signed");
+    expect(r.daysRemaining ?? 0).toBeGreaterThan(0);
+    expect(r.notAfter).toBeTruthy();
+  }, 15000);
+
+  // The cert is issued for CN=localhost; connecting by another name
+  // must fail hostname verification even when the chain is trusted.
+  it("reports a hostname mismatch as invalid", async () => {
+    const r = await checkSSL("127.0.0.1", server.port, {
+      timeoutMs: 5000,
+      ca: server.cert,
+    });
+    expect(r.valid).toBe(false);
+    expect(r.error).toBe("hostname_mismatch");
   }, 15000);
 
   it("returns an error for an unreachable host/port", async () => {

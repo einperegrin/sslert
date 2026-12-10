@@ -1,3 +1,4 @@
+import { pathToFileURL } from "node:url";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
@@ -15,9 +16,7 @@ import { startScheduler, stopScheduler, getCheckIntervalMinutes } from "./servic
 import { recentAlerts } from "./services/alerter.js";
 import { logger } from "./services/logger.js";
 import {
-  dbQueryDurationSeconds,
   domainsTotal,
-  httpRequestDurationSeconds,
   lastAlertTimestampSeconds,
   lastCheckTimestampSeconds,
   registry,
@@ -313,7 +312,7 @@ export function createApp(options?: { db?: DB }) {
     // (`YYYY-MM-DD HH:MM:SS` UTC, no `Z`). Rewrite to ISO 8601 so the
     // dashboard renders the dispatch time correctly regardless of
     // browser timezone.
-    const rows = recentAlerts(limit).map((r) => ({
+    const rows = recentAlerts(limit, db).map((r) => ({
       alert: {
         id: r.alert.id,
         level: r.alert.level,
@@ -379,31 +378,25 @@ export function createApp(options?: { db?: DB }) {
     );
   });
 
-  // Track the duration of every /api/* request. v0.3 records a single
-  // histogram with `result` and `method` labels — the previous code
-  // accidentally reused `checkDurationSeconds` (which is for SSL/TLS
-  // check timing) and only labelled it by `result`, polluting the
-  // cert-check metric with HTTP request latencies. (Copilot review:
-  // index.ts:192, index.ts:195.)
-  app.use("/api/*", async (c, next) => {
-    const end = httpRequestDurationSeconds.startTimer();
-    const dbEnd = dbQueryDurationSeconds.startTimer();
-    try {
-      await next();
-    } finally {
-      const status = c.res?.status ?? 0;
-      end({
-        result: status && status < 400 ? "success" : "failure",
-        method: c.req.method,
-      });
-      dbEnd({ operation: "request" });
-    }
-  });
-
   return app;
 }
 
+/**
+ * Refuse to start with a configuration that disables auth in
+ * production. (Previously only the auth middleware checked this, so the
+ * process booted fine and then answered 500 to every API request.)
+ */
+export function assertSafeConfig(env: NodeJS.ProcessEnv = process.env): void {
+  if (env.AUTH_DISABLED === "1" && env.NODE_ENV === "production") {
+    throw new Error("AUTH_DISABLED=1 is forbidden when NODE_ENV=production. Remove the env var.");
+  }
+}
+
+/** Upper bound for graceful shutdown before we force-exit. */
+const SHUTDOWN_TIMEOUT_MS = 10_000;
+
 export async function bootstrap() {
+  assertSafeConfig();
   getDb();
   runSqlMigrations();
   const app = createApp();
@@ -421,36 +414,54 @@ export async function bootstrap() {
   // loop while the scheduler lock (running=1) was still set in SQLite,
   // so the next boot bailed for 30 minutes believing a tick was still
   // alive. (v0.4.1 code-review CRITICAL.)
-  const shutdown = async () => {
+  let shuttingDown = false;
+  const shutdown = async (exitCode = 0) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     logger.info("[api] shutting down");
+    // `server.close()` waits for every open connection; idle keep-alive
+    // sockets could hold it forever. Force-exit after a deadline.
+    const forceExit = setTimeout(() => {
+      logger.error({ timeoutMs: SHUTDOWN_TIMEOUT_MS }, "shutdown timed out, forcing exit");
+      process.exit(exitCode || 1);
+    }, SHUTDOWN_TIMEOUT_MS);
+    forceExit.unref();
     try {
       stopScheduler();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        // Node >= 18.2: drop idle keep-alive connections right away.
+        (server as { closeIdleConnections?: () => void }).closeIdleConnections?.();
+      });
       closeDb();
     } catch (err) {
       logger.error({ err }, "shutdown error");
     }
-    process.exit(0);
+    process.exit(exitCode);
   };
-  process.on("SIGTERM", () => void shutdown());
-  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown(0));
+  process.on("SIGINT", () => void shutdown(0));
 
   // Catch-all for anything that escaped every `try/catch`. Log and exit
   // cleanly so the orchestrator restarts us; without these the process
   // would just vanish with no trace.
   process.on("uncaughtException", (err) => {
     logger.fatal({ err }, "uncaughtException");
-    void shutdown();
+    void shutdown(1);
   });
   process.on("unhandledRejection", (reason) => {
     logger.fatal({ err: reason }, "unhandledRejection");
-    void shutdown();
+    void shutdown(1);
   });
 
   return { app, server };
 }
 
-const isDirect = import.meta.url === `file://${process.argv[1]}`;
+const isDirect =
+  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isDirect) {
-  bootstrap();
+  bootstrap().catch((err) => {
+    logger.fatal({ err }, "[api] failed to start");
+    process.exit(1);
+  });
 }
