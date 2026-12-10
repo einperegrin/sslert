@@ -26,7 +26,7 @@ async function waitForOk(url, timeoutMs) {
 export default async function globalSetup() {
   const repoRoot = join(fileURLToPath(import.meta.url), "..", "..", "..", "..");
   const apiDir = join(repoRoot, "packages", "api");
-  const webDir = repoRoot;
+  const webDir = join(repoRoot, "packages", "web");
   const tempDir = mkdtempSync(join(tmpdir(), "cp-e2e-"));
   const dbPath = join(tempDir, "sslert.db");
   const apiPort = 31000 + Math.floor(Math.random() * 1000);
@@ -82,13 +82,23 @@ export default async function globalSetup() {
   await waitForOk("http://127.0.0.1:4173/", 15000);
 
   process.env["SSLERT_E2E_API"] = apiBase;
+  process.env["SSLERT_E2E_WEB"] = "http://127.0.0.1:4173";
   process.env["SSLERT_E2E_TOKEN"] = token;
   process.env["SSLERT_E2E_DB"] = dbPath;
   process.env["SSLERT_E2E_TEMP"] = tempDir;
 
-  process.on("SIGTERM", () => {
+  // Returning a function from globalSetup makes Playwright call it as
+  // the global teardown. Without it the api + vite preview children
+  // outlived the run, kept `playwright test` from exiting and blocked
+  // port 4173 for the next run. SIGTERM is still handled for Ctrl-C.
+  let stopped = false;
+  const teardown = async () => {
+    if (stopped) return;
+    stopped = true;
     api.kill("SIGTERM");
     web.kill("SIGTERM");
-    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
-  });
+    rmSync(tempDir, { recursive: true, force: true });
+  };
+  process.on("SIGTERM", () => void teardown());
+  return teardown;
 }
