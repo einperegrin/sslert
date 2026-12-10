@@ -41,7 +41,7 @@
 # ----------------------------------------------------------------------------
 # Stage 1: install npm deps (shared by api and web builds).
 # ----------------------------------------------------------------------------
-FROM node:22.13.1-bookworm-slim@sha256:83fdfa2a4de32d7f8d79829ea259bd6a4821f8b2d123204ac467fbe3966450fc AS deps
+FROM node:24.24.0-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS deps
 WORKDIR /app
 # Same copy pattern as packages/api/Dockerfile — workspace layout.
 COPY package.json package-lock.json ./
@@ -68,7 +68,7 @@ RUN cd packages/web && npx vite build
 # ----------------------------------------------------------------------------
 # Final stage: combine both prebuilt artefacts into a single runtime image.
 # ----------------------------------------------------------------------------
-FROM node:22.13.1-bookworm-slim@sha256:83fdfa2a4de32d7f8d79829ea259bd6a4821f8b2d123204ac467fbe3966450fc AS runtime
+FROM node:24.24.0-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS runtime
 
 # nginx + tini + wget (for /health) + ca-certs (for outbound HTTPS to RDAP/WHOIS).
 # tini is a tiny init that reaps zombies and forwards signals — without it,
@@ -123,7 +123,7 @@ RUN chmod 0755 /usr/local/bin/api-entrypoint.sh \
     # /app/packages/api. Running `npm ci` from the workspace root
     # produces a single hoisted /app/node_modules that contains every
     # dep from every workspace package — including @hono/swagger-ui
-    # and @hono/zod-openapi (api deps). If we install from
+    # and @asteasolutions/zod-to-openapi (api deps). If we install from
     # /app/packages/api, npm nests them under packages/api/node_modules
     # and the api's ESM resolver (which walks up from /app/dist) can't
     # find them at /app/node_modules. This is the same trap that

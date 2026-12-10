@@ -13,12 +13,12 @@ jobs:
   build-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11  # v4.1.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Setup Node
-        uses: actions/setup-node@1e60f620b9541d16bece96c5465dc8ee9832be0b  # v4.0.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
-          node-version: "22"
+          node-version: "24"
           cache: "npm"
 
       - name: Install Linux deps (better-sqlite3 build)
@@ -33,9 +33,10 @@ jobs:
         run: npm run typecheck
 
       - name: Test
-        # Retry on SQLITE_BUSY (transient lock contention between vitest workers
-        # in routes/* tests that import the singleton DB; harmless flake).
-        run: npm test || npm test
+        run: npm test
+
+      - name: Network tests (live SSL.com test endpoints)
+        run: npm run test:network --workspace=@sslert/api
 
       - name: Build
         run: npm run build
@@ -53,23 +54,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11  # v4.1.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0  # full history needed for gitleaks diff scan
 
       - name: Setup Node
-        uses: actions/setup-node@1e60f620b9541d16bece96c5465dc8ee9832be0b  # v4.0.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
-          node-version: "22"
+          node-version: "24"
           cache: "npm"
 
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
 
       - name: Run npm audit (high+)
-        # TODO: remove continue-on-error after v0.2 hardening tasks fix the existing vulns
-        # Tracked separately; gate is in place so regressions are caught immediately.
-        continue-on-error: true
         run: npm audit --audit-level=high
 
       - name: Trivy filesystem scan (HIGH,CRITICAL)

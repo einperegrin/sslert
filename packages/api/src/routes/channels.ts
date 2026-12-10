@@ -22,8 +22,8 @@ const channelNameSchema = z.enum(["email", "webhook", "telegram", "slack", "ntfy
 // SSLert instance. Min length 16, max 256.
 const channelConfigSchema = z
   .object({
-    url: z.string().url().optional(),
-    to: z.string().email().optional(),
+    url: z.url().optional(),
+    to: z.email().optional(),
     from: z.string().optional(),
     // Secret fields accept `null` = "remove this field" (PATCH/upsert).
     botToken: z.string().nullable().optional(),
@@ -180,8 +180,8 @@ export function createChannelsRouter(db: DB): Hono<Env> {
               enabled: z.boolean().optional(),
               config: z
                 .object({
-                  url: z.string().url().optional(),
-                  to: z.string().email().optional(),
+                  url: z.url().optional(),
+                  to: z.email().optional(),
                   from: z.string().optional(),
                   botToken: z.string().nullable().optional(),
                   chatId: z.union([z.string(), z.number()]).optional(),
@@ -239,8 +239,8 @@ export function createChannelsRouter(db: DB): Hono<Env> {
               enabled: z.boolean().optional(),
               config: z
                 .object({
-                  url: z.string().url().optional(),
-                  to: z.string().email().optional(),
+                  url: z.url().optional(),
+                  to: z.email().optional(),
                   from: z.string().optional(),
                   botToken: z.string().nullable().optional(),
                   chatId: z.union([z.string(), z.number()]).optional(),
@@ -348,7 +348,7 @@ export function createChannelsRouter(db: DB): Hono<Env> {
     }
     const parsed = createSchema.safeParse(body);
     if (!parsed.success) {
-      return c.json({ error: "Invalid input", details: parsed.error.flatten() }, 400);
+      return c.json({ error: "Invalid input", details: z.flattenError(parsed.error) }, 400);
     }
 
     // H-1: validate URL-bearing channel config at write time.
@@ -403,17 +403,14 @@ export function createChannelsRouter(db: DB): Hono<Env> {
     }
 
     const now = new Date().toISOString();
-    // Drizzle 0.36 infers the value type from the required-without-default
-    // columns only; the boolean default and timestamp defaults are fine
-    // at runtime, so we widen the call site to the full Insert type.
-    const values = {
+    const values: typeof alertChannels.$inferInsert = {
       domainId,
       channel: parsed.data.channel,
       enabled: parsed.data.enabled,
       config: configJson,
       createdAt: now,
       updatedAt: now,
-    } as typeof alertChannels.$inferInsert;
+    };
     const inserted = db.insert(alertChannels).values(values).returning().all()[0];
     recordAudit(db, {
       actorType: "api_token",
@@ -445,7 +442,7 @@ export function createChannelsRouter(db: DB): Hono<Env> {
     }
     const parsed = updateSchema.safeParse(body);
     if (!parsed.success) {
-      return c.json({ error: "Invalid input", details: parsed.error.flatten() }, 400);
+      return c.json({ error: "Invalid input", details: z.flattenError(parsed.error) }, 400);
     }
 
     // H-1: if the patch updates the config, re-validate URL-bearing fields.

@@ -16,16 +16,9 @@
     "test:e2e": "npm run test:e2e --workspace=@sslert/web",
     "lint": "npm run lint --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present",
-    "db:generate": "npm run db:generate --workspace=@sslert/api",
     "db:migrate": "npm run db:migrate --workspace=@sslert/api"
   },
   "engines": {
-    "node": ">=20"
-  },
-  "overrides": {
-    "vite": "^6.0.0"
-  },
-  "dependencies": {
-    "@hono/swagger-ui": "^0.6.1"
+    "node": ">=22.19"
   }
 }

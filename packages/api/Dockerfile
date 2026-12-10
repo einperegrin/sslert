@@ -12,7 +12,7 @@
 #   * `ca-certificates` is the only apt package installed; cached clean.
 #
 # Layered so changes to src don't bust the npm install layer.
-FROM node:22.13.1-bookworm-slim@sha256:83fdfa2a4de32d7f8d79829ea259bd6a4821f8b2d123204ac467fbe3966450fc AS deps
+FROM node:24.24.0-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 COPY packages/api/package.json ./packages/api/
@@ -25,7 +25,7 @@ COPY packages/api ./packages/api
 RUN cd packages/api && npx tsc -p tsconfig.json
 
 # Runtime image — non-root user, lockfile-driven install.
-FROM node:22.13.1-bookworm-slim@sha256:83fdfa2a4de32d7f8d79829ea259bd6a4821f8b2d123204ac467fbe3966450fc AS runtime
+FROM node:24.24.0-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
 RUN apt-get update \
@@ -54,8 +54,6 @@ COPY --from=build --chown=sslert:sslert /app/packages/api/src/db/migrations   ./
 
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh \
     && cd /app/packages/api && npm ci --omit=dev --no-audit --no-fund \
-    && mkdir -p /app/node_modules/@hono \
-    && cp -r /app/packages/api/node_modules/@hono/swagger-ui /app/node_modules/@hono/swagger-ui \
     && chown -R root:root /app/node_modules \
     && chmod -R a+rX /app/dist /app/packages /app/package.json /app/package-lock.json /app/node_modules \
     && npm cache clean --force

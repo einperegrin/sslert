@@ -239,7 +239,7 @@ export function createDomainsRouter(db: DB): Hono<Env> {
     }
     const parsed = addDomainSchema.safeParse(body);
     if (!parsed.success) {
-      return c.json({ error: "Invalid input", details: parsed.error.flatten() }, 400);
+      return c.json({ error: "Invalid input", details: z.flattenError(parsed.error) }, 400);
     }
     const { hostname, port } = parsed.data;
 

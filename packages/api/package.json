@@ -14,7 +14,6 @@
     "test:watch": "vitest",
     "lint": "tsc --noEmit -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx src/db/migrate.ts",
     "token:create": "tsx src/cli/tokens.ts create",
     "token:list": "tsx src/cli/tokens.ts list",
@@ -24,28 +23,26 @@
     "backup:restore": "tsx src/cli/backup.ts restore"
   },
   "dependencies": {
-    "@hono/node-server": "^1.13.5",
-    "@hono/swagger-ui": "^0.5.3",
-    "@hono/zod-openapi": "^0.19.10",
-    "better-sqlite3": "^11.5.0",
-    "drizzle-orm": "^0.36.4",
-    "hono": "^4.6.10",
-    "node-cron": "^3.0.3",
-    "pino": "^10.3.1",
+    "@asteasolutions/zod-to-openapi": "^9.1.0",
+    "@hono/node-server": "^2.1.11",
+    "@hono/swagger-ui": "^0.6.3",
+    "better-sqlite3": "^13.2.0",
+    "drizzle-orm": "^0.45.4",
+    "hono": "^4.13.24",
+    "node-cron": "^4.6.0",
+    "pino": "^10.4.0",
     "prom-client": "^15.1.3",
-    "rate-limiter-flexible": "^11.2.0",
-    "resend": "^4.0.1",
+    "rate-limiter-flexible": "^11.7.1",
+    "resend": "^6.43.2",
     "tldts": "^7.6.6",
     "undici": "^8.14.1",
-    "zod": "^3.23.8"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "^7.6.12",
-    "@types/node": "^22.9.0",
-    "@types/node-cron": "^3.0.11",
-    "drizzle-kit": "^0.28.1",
-    "tsx": "^4.19.2",
-    "typescript": "^5.6.3",
-    "vitest": "^2.1.5"
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^22.20.8",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
   }
 }
