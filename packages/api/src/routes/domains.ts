@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { and, desc, eq } from "drizzle-orm";
-import { type DB, getDb } from "../db/index.js";
+import type { DB } from "../db/index.js";
 import { domains, checks } from "../db/schema.js";
 import { runCheckForDomainById } from "../services/checker-runner.js";
 import { isPrivateAddress } from "../services/ssrf-guard.js";
@@ -78,7 +78,7 @@ type Env = {
   Variables: { db: DB; actor?: { id: number; label: string } };
 };
 
-export function createDomainsRouter(db: DB = getDb()): Hono<Env> {
+export function createDomainsRouter(db: DB): Hono<Env> {
   const app = new Hono<Env>();
 
   app.use("*", async (c, next) => {
@@ -239,9 +239,25 @@ export function createDomainsRouter(db: DB = getDb()): Hono<Env> {
     }
     const parsed = addDomainSchema.safeParse(body);
     if (!parsed.success) {
-      return c.json({ error: "Invalid input", details: parsed.error.flatten() }, 400);
+      return c.json({ error: "Invalid input", details: z.flattenError(parsed.error) }, 400);
     }
     const { hostname, port } = parsed.data;
+
+    // Restrict port to standard TLS ports (443, 8443) unless explicitly
+    // overridden. Closes part of H-1 — arbitrary port = easy pivot.
+    if (
+      process.env.ALLOW_NONSTANDARD_TLS_PORTS !== "1" &&
+      port !== 443 &&
+      port !== 8443
+    ) {
+      return c.json(
+        {
+          error: "Port must be 443 or 8443",
+          hint: "Set ALLOW_NONSTANDARD_TLS_PORTS=1 to allow other ports.",
+        },
+        400
+      );
+    }
 
     // SSRF guard: block private/loopback/link-local targets. Closes C-2.
     // Skip only when ALLOW_PRIVATE_HOSTS=1 (air-gapped deployments); the
@@ -260,22 +276,6 @@ export function createDomainsRouter(db: DB = getDb()): Hono<Env> {
           400
         );
       }
-    }
-
-    // Restrict port to standard TLS ports (443, 8443) unless explicitly
-    // overridden. Closes part of H-1 — arbitrary port = easy pivot.
-    if (
-      process.env.ALLOW_NONSTANDARD_TLS_PORTS !== "1" &&
-      port !== 443 &&
-      port !== 8443
-    ) {
-      return c.json(
-        {
-          error: "Port must be 443 or 8443",
-          hint: "Set ALLOW_NONSTANDARD_TLS_PORTS=1 to allow other ports.",
-        },
-        400
-      );
     }
 
     const existing = db
@@ -479,4 +479,3 @@ export function createDomainsRouter(db: DB = getDb()): Hono<Env> {
   return app;
 }
 
-export const domainsRouter = createDomainsRouter();

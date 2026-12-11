@@ -97,3 +97,14 @@ describe("GET /api/config (M-3)", () => {
     expect(body.checkIntervalMinutes).toBe(120);
   });
 });
+
+describe("assertSafeConfig", () => {
+  it("refuses AUTH_DISABLED=1 with NODE_ENV=production at boot", async () => {
+    const { assertSafeConfig } = await import("./index.js");
+    expect(() => assertSafeConfig({ AUTH_DISABLED: "1", NODE_ENV: "production" })).toThrow(
+      /AUTH_DISABLED/
+    );
+    expect(() => assertSafeConfig({ AUTH_DISABLED: "1", NODE_ENV: "development" })).not.toThrow();
+    expect(() => assertSafeConfig({ NODE_ENV: "production" })).not.toThrow();
+  });
+});

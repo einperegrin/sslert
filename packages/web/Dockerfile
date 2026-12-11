@@ -6,7 +6,7 @@
 #   unauthenticated and lightweight.
 # - Task 2.6 (H-5/H-8/H-9): nginx base image pinned by digest, non-root
 #   user, no mutable tags in production.
-FROM node:22.13.1-bookworm-slim@sha256:83fdfa2a4de32d7f8d79829ea259bd6a4821f8b2d123204ac467fbe3966450fc AS deps
+FROM node:24.24.0-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 COPY packages/api/package.json ./packages/api/
@@ -23,7 +23,7 @@ RUN cd packages/web && npx vite build
 # which makes the master process run as root (required to bind port 80)
 # and the WORKER processes run as the unprivileged "nginx" user (UID 101).
 # The master never reads/writes request data — only the workers do.
-FROM nginx:1.27.3-alpine@sha256:814a8e88df978ade80e584cc5b333144b9372a8e3c98872d07137dbf3b44d0e4 AS runtime
+FROM nginx:1.30.9-alpine@sha256:f4d899d80aace5e118306956588eb256be0a1bcac97058d98e4788cd1c9082d5 AS runtime
 
 # Make the writable paths (cache, logs, html) owned by the nginx user so
 # workers can write to them; the config is owned by root so it can't be

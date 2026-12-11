@@ -5,6 +5,9 @@ import { checks, domains } from "../db/schema.js";
 import Database from "better-sqlite3";
 import { createApp } from "../index.js";
 
+// Unit tests must not depend on real DNS.
+vi.mock("node:dns/promises", () => import("../test/fake-dns.js"));
+
 function makeDb(): { db: DB; sqlite: Database.Database } {
   const { db, sqlite } = createInMemoryDb();
   runSqlMigrations(sqlite);

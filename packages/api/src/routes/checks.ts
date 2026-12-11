@@ -1,12 +1,12 @@
 import { Hono } from "hono";
 import { desc, eq } from "drizzle-orm";
-import { type DB, getDb } from "../db/index.js";
+import type { DB } from "../db/index.js";
 import { checks } from "../db/schema.js";
 import { openApiRegistry } from "../openapi/registry.js";
 import { z } from "zod";
 import { toIsoString } from "../lib/datetime.js";
 
-export function createChecksRouter(db: DB = getDb()): Hono {
+export function createChecksRouter(db: DB): Hono {
   const app = new Hono();
 
   // Register the /api/checks path on the OpenAPI registry. The runtime
@@ -90,4 +90,3 @@ export function createChecksRouter(db: DB = getDb()): Hono {
   return app;
 }
 
-export const checksRouter = createChecksRouter();

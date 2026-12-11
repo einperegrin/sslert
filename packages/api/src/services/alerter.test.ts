@@ -441,4 +441,124 @@ describe("alert dispatch (multi-channel + dedup)", () => {
     // sentAt is populated on success.
     expect(emailRows[0]!.sentAt).not.toBeNull();
   });
+  function seedDomainAndCheck(hostname: string, daysRemaining: number | null) {
+    const domain = db
+      .insert(domains)
+      .values({ hostname, port: 443 })
+      .returning()
+      .all()[0]!;
+    const check = db
+      .insert(checks)
+      .values({ domainId: domain.id, valid: false, daysRemaining })
+      .returning({ id: checks.id })
+      .all()[0]!;
+    return { domainId: domain.id, checkId: check.id };
+  }
+
+  it("a failed send is retried after the backoff, not suppressed for 24h", async () => {
+    const { domainId, checkId } = seedDomainAndCheck("retry.example", 5);
+    channelErrors.email = { error: "resend down" };
+    const first = await processCheckAlert({
+      checkId, domainId, certDaysRemaining: 5, domainDaysRemaining: null, db,
+    });
+    expect(first.cert?.[0]?.status).toBe("failed");
+
+    // Within the backoff window the dead channel is not hammered: no new row.
+    channelErrors.email = null;
+    const second = await processCheckAlert({
+      checkId, domainId, certDaysRemaining: 5, domainDaysRemaining: null, db,
+    });
+    expect(second.cert?.[0]?.status).toBe("deduped");
+    expect(db.select().from(alerts).all()).toHaveLength(1);
+
+    // Once the failed attempt is older than the backoff, it is retried.
+    sqlite
+      .prepare("UPDATE alerts SET created_at = datetime('now', '-2 hours')")
+      .run();
+    const third = await processCheckAlert({
+      checkId, domainId, certDaysRemaining: 5, domainDaysRemaining: null, db,
+    });
+    expect(third.cert?.[0]?.status).toBe("sent");
+  });
+
+  it("check failures are deduped per error code", async () => {
+    const { domainId, checkId } = seedDomainAndCheck("codes.example", 80);
+    const run = (certError: string) =>
+      processCheckAlert({
+        checkId, domainId, certDaysRemaining: 80, certError, domainDaysRemaining: null, db,
+      });
+    expect((await run("tls_timeout")).cert?.[0]?.status).toBe("sent");
+    expect((await run("tls_timeout")).cert?.[0]?.status).toBe("deduped");
+    // A different failure an hour later must not be hidden by the first.
+    expect((await run("hostname_mismatch")).cert?.[0]?.status).toBe("sent");
+    const levels = db.select().from(alerts).all().map((r) => r.level);
+    expect(levels).toEqual(["check_failed:tls_timeout", "check_failed:hostname_mismatch"]);
+    // The payload level stays the generic one.
+    expect(sentByChannel.email.map((m) => m.content.level)).toEqual(["check_failed", "check_failed"]);
+  });
+
+  it("the dedup window does not slide: re-alerts 24h after the last real send", async () => {
+    const { domainId, checkId } = seedDomainAndCheck("window.example", 5);
+    const sqliteTs = (msAgo: number) =>
+      new Date(Date.now() - msAgo).toISOString().replace("T", " ").replace(/\.\d{3}Z$/, "");
+    // A real send 25h ago, followed by a deduped attempt 1h ago (as the
+    // pre-fix code used to write on every tick).
+    db.insert(alerts).values([
+      { domainId, checkId, source: "cert", channel: "email", level: "urgent", status: "sent", createdAt: sqliteTs(25 * 3600_000) },
+      { domainId, checkId, source: "cert", channel: "email", level: "urgent", status: "deduped", createdAt: sqliteTs(3600_000) },
+    ]).run();
+
+    const out = await processCheckAlert({
+      checkId, domainId, certDaysRemaining: 5, domainDaysRemaining: null, db,
+    });
+    expect(out.cert?.[0]?.status).toBe("sent");
+  });
+
+  it("does not write a row for deduped attempts", async () => {
+    const { domainId, checkId } = seedDomainAndCheck("norow.example", 5);
+    await processCheckAlert({ checkId, domainId, certDaysRemaining: 5, domainDaysRemaining: null, db });
+    await processCheckAlert({ checkId, domainId, certDaysRemaining: 5, domainDaysRemaining: null, db });
+    const rows = db.select().from(alerts).all();
+    expect(rows.map((r) => r.status)).toEqual(["sent"]);
+  });
+
+  it("alerts on a non-expiry check failure even with >30 days remaining", async () => {
+    const { domainId, checkId } = seedDomainAndCheck("mismatch.example", 80);
+    const out = await processCheckAlert({
+      checkId, domainId,
+      certDaysRemaining: 80,
+      certError: "hostname_mismatch",
+      domainDaysRemaining: null,
+      db,
+    });
+    expect(out.cert?.[0]?.status).toBe("sent");
+    expect(out.cert?.[0]?.level).toBe("check_failed");
+    const mail = sentByChannel.email[0]!;
+    expect(mail.content.subject).toContain("CHECK FAILED (hostname_mismatch)");
+    expect(mail.content.text).toContain("Error: hostname_mismatch");
+  });
+
+  it("alerts on an unreachable host (no cert, null daysRemaining)", async () => {
+    const { domainId, checkId } = seedDomainAndCheck("down.example", null);
+    const out = await processCheckAlert({
+      checkId, domainId,
+      certDaysRemaining: null,
+      certError: "connection_refused",
+      domainDaysRemaining: null,
+      db,
+    });
+    expect(out.cert?.map((r) => r.level)).toEqual(["check_failed"]);
+  });
+
+  it("an expired cert alerts once as emergency, not additionally as check_failed", async () => {
+    const { domainId, checkId } = seedDomainAndCheck("expired.example", -3);
+    const out = await processCheckAlert({
+      checkId, domainId,
+      certDaysRemaining: -3,
+      certError: "cert_expired",
+      domainDaysRemaining: null,
+      db,
+    });
+    expect(out.cert?.map((r) => r.level)).toEqual(["emergency"]);
+  });
 });

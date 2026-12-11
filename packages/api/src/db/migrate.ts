@@ -1,23 +1,22 @@
-import { migrate } from "drizzle-orm/better-sqlite3/migrator";
-import { getDb, closeDb } from "./index.js";
-import { existsSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
-import { getDatabasePath } from "./index.js";
+/**
+ * `npm run db:migrate` — apply the hand-written SQL migrations in
+ * ./migrations (the same runner the API uses on boot). Useful before a
+ * manual backup/restore or to pre-create a database file.
+ *
+ * (The previous version used drizzle-kit's migrator, which expects a
+ * `meta/_journal.json` this project never generates, so it always threw.)
+ */
+import { pathToFileURL } from "node:url";
+import { closeDb, getDatabasePath, getDb } from "./index.js";
+import { runSqlMigrations } from "./sqlmigrate.js";
 
 export function runMigrations(): void {
-  const db = getDb();
-  const migrationsFolder = new URL("./migrations", import.meta.url).pathname;
-  if (!existsSync(migrationsFolder)) {
-    throw new Error(`Migrations folder not found: ${migrationsFolder}`);
-  }
-  migrate(db, { migrationsFolder });
+  getDb(); // creates the parent directory if needed
+  runSqlMigrations();
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  const dbPath = getDatabasePath();
-  const dir = dirname(dbPath);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
   runMigrations();
-  console.log(`Migrations applied at ${dbPath}`);
+  console.log(`Migrations applied at ${getDatabasePath()}`);
   closeDb();
 }

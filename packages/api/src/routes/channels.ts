@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { and, eq } from "drizzle-orm";
-import { type DB, getDb } from "../db/index.js";
+import type { DB } from "../db/index.js";
 import { alertChannels, domains } from "../db/schema.js";
 import { validateWebhookUrl } from "../services/url-guard.js";
 import { recordAudit } from "../services/audit.js";
@@ -22,17 +22,49 @@ const channelNameSchema = z.enum(["email", "webhook", "telegram", "slack", "ntfy
 // SSLert instance. Min length 16, max 256.
 const channelConfigSchema = z
   .object({
-    url: z.string().url().optional(),
-    to: z.string().email().optional(),
+    url: z.url().optional(),
+    to: z.email().optional(),
     from: z.string().optional(),
-    botToken: z.string().optional(),
+    // Secret fields accept `null` = "remove this field" (PATCH/upsert).
+    botToken: z.string().nullable().optional(),
     chatId: z.union([z.string(), z.number()]).optional(),
     topic: z.string().optional(),
     server: z.string().optional(),
-    secret: z.string().min(16).max(256).optional(),
+    secret: z.string().min(16).max(256).nullable().optional(),
   })
   .strict()
   .partial();
+
+/**
+ * Config keys that are credentials. They are write-only: never echoed
+ * back by the API (the response lists which ones are set in
+ * `secretFields`), and preserved when an update omits them.
+ */
+const SECRET_KEYS = ["secret", "botToken"] as const;
+
+/**
+ * Merge an incoming config over the stored one.
+ * - `mode: "patch"`  — every omitted key is kept (partial update).
+ * - `mode: "replace"` — only omitted SECRET keys are kept (upsert).
+ * In both modes an explicit `null` removes the key.
+ */
+function mergeConfig(
+  stored: Record<string, unknown>,
+  incoming: Record<string, unknown>,
+  mode: "patch" | "replace"
+): Record<string, unknown> {
+  const base: Record<string, unknown> =
+    mode === "patch"
+      ? { ...stored }
+      : Object.fromEntries(
+          SECRET_KEYS.filter((k) => stored[k] !== undefined).map((k) => [k, stored[k]])
+        );
+  for (const [k, v] of Object.entries(incoming)) {
+    if (v === null) delete base[k];
+    else if (v !== undefined) base[k] = v;
+  }
+  return base;
+}
 
 const createSchema = z.object({
   channel: channelNameSchema,
@@ -97,7 +129,7 @@ function ensureDomainExists(db: DB, domainId: number): boolean {
   return Boolean(row);
 }
 
-export function createChannelsRouter(db: DB = getDb()): Hono<Env> {
+export function createChannelsRouter(db: DB): Hono<Env> {
   const app = new Hono<Env>();
 
   app.use("*", async (c, next) => {
@@ -148,14 +180,14 @@ export function createChannelsRouter(db: DB = getDb()): Hono<Env> {
               enabled: z.boolean().optional(),
               config: z
                 .object({
-                  url: z.string().url().optional(),
-                  to: z.string().email().optional(),
+                  url: z.url().optional(),
+                  to: z.email().optional(),
                   from: z.string().optional(),
-                  botToken: z.string().optional(),
+                  botToken: z.string().nullable().optional(),
                   chatId: z.union([z.string(), z.number()]).optional(),
                   topic: z.string().optional(),
                   server: z.string().optional(),
-                  secret: z.string().min(16).max(256).optional(),
+                  secret: z.string().min(16).max(256).nullable().optional(),
                 })
                 .optional(),
             }),
@@ -207,14 +239,14 @@ export function createChannelsRouter(db: DB = getDb()): Hono<Env> {
               enabled: z.boolean().optional(),
               config: z
                 .object({
-                  url: z.string().url().optional(),
-                  to: z.string().email().optional(),
+                  url: z.url().optional(),
+                  to: z.email().optional(),
                   from: z.string().optional(),
-                  botToken: z.string().optional(),
+                  botToken: z.string().nullable().optional(),
                   chatId: z.union([z.string(), z.number()]).optional(),
                   topic: z.string().optional(),
                   server: z.string().optional(),
-                  secret: z.string().min(16).max(256).optional(),
+                  secret: z.string().min(16).max(256).nullable().optional(),
                 })
                 .optional(),
             }),
@@ -291,10 +323,10 @@ export function createChannelsRouter(db: DB = getDb()): Hono<Env> {
         domainId,
         channel: "email",
         enabled: true,
-        config: {
-          to: process.env.ALERT_EMAIL_TO,
-          from: process.env.ALERT_EMAIL_FROM ?? "sslert@localhost",
-        },
+        // The global ALERT_EMAIL_TO is not echoed (same policy as
+        // /api/config, M-3); the UI renders this as "default recipient".
+        config: {},
+        secretFields: [],
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       });
@@ -316,7 +348,7 @@ export function createChannelsRouter(db: DB = getDb()): Hono<Env> {
     }
     const parsed = createSchema.safeParse(body);
     if (!parsed.success) {
-      return c.json({ error: "Invalid input", details: parsed.error.flatten() }, 400);
+      return c.json({ error: "Invalid input", details: z.flattenError(parsed.error) }, 400);
     }
 
     // H-1: validate URL-bearing channel config at write time.
@@ -328,19 +360,21 @@ export function createChannelsRouter(db: DB = getDb()): Hono<Env> {
       return c.json({ error: urlError }, 400);
     }
 
-    const configJson = JSON.stringify(parsed.data.config);
-
     // Upsert by (domain_id, channel). For email, this overrides the
     // synthetic default and is the only way to set per-domain email
     // recipients explicitly.
     const existing = db
-      .select({ id: alertChannels.id })
+      .select({ id: alertChannels.id, config: alertChannels.config })
       .from(alertChannels)
       .where(
         and(eq(alertChannels.domainId, domainId), eq(alertChannels.channel, parsed.data.channel))
       )
       .limit(1)
       .all()[0];
+
+    const configJson = JSON.stringify(
+      mergeConfig(existing ? parseConfig(existing.config) : {}, parsed.data.config, "replace")
+    );
 
     if (existing) {
       const updated = db
@@ -369,17 +403,14 @@ export function createChannelsRouter(db: DB = getDb()): Hono<Env> {
     }
 
     const now = new Date().toISOString();
-    // Drizzle 0.36 infers the value type from the required-without-default
-    // columns only; the boolean default and timestamp defaults are fine
-    // at runtime, so we widen the call site to the full Insert type.
-    const values = {
+    const values: typeof alertChannels.$inferInsert = {
       domainId,
       channel: parsed.data.channel,
       enabled: parsed.data.enabled,
       config: configJson,
       createdAt: now,
       updatedAt: now,
-    } as typeof alertChannels.$inferInsert;
+    };
     const inserted = db.insert(alertChannels).values(values).returning().all()[0];
     recordAudit(db, {
       actorType: "api_token",
@@ -411,15 +442,16 @@ export function createChannelsRouter(db: DB = getDb()): Hono<Env> {
     }
     const parsed = updateSchema.safeParse(body);
     if (!parsed.success) {
-      return c.json({ error: "Invalid input", details: parsed.error.flatten() }, 400);
+      return c.json({ error: "Invalid input", details: z.flattenError(parsed.error) }, 400);
     }
 
     // H-1: if the patch updates the config, re-validate URL-bearing fields.
     // We need the channel name to know which fields to check, so we read
     // the existing row.
+    let mergedConfig: Record<string, unknown> | undefined;
     if (parsed.data.config !== undefined) {
       const existing = db
-        .select({ channel: alertChannels.channel })
+        .select({ channel: alertChannels.channel, config: alertChannels.config })
         .from(alertChannels)
         .where(and(eq(alertChannels.id, id), eq(alertChannels.domainId, domainId)))
         .limit(1)
@@ -427,9 +459,10 @@ export function createChannelsRouter(db: DB = getDb()): Hono<Env> {
       if (!existing) {
         return c.json({ error: "Not found" }, 404);
       }
+      mergedConfig = mergeConfig(parseConfig(existing.config), parsed.data.config, "patch");
       const urlError = await validateChannelConfig(
         existing.channel as "email" | "webhook" | "telegram" | "slack" | "ntfy",
-        parsed.data.config
+        mergedConfig
       );
       if (urlError) {
         return c.json({ error: urlError }, 400);
@@ -438,7 +471,7 @@ export function createChannelsRouter(db: DB = getDb()): Hono<Env> {
 
     const update: Record<string, unknown> = { updatedAt: new Date().toISOString() };
     if (parsed.data.enabled !== undefined) update.enabled = parsed.data.enabled;
-    if (parsed.data.config !== undefined) update.config = JSON.stringify(parsed.data.config);
+    if (mergedConfig !== undefined) update.config = JSON.stringify(mergedConfig);
 
     const result = db
       .update(alertChannels)
@@ -497,12 +530,19 @@ function parseConfig(raw: string): Record<string, unknown> {
 }
 
 function rowToJson(r: typeof alertChannels.$inferSelect) {
+  const config = parseConfig(r.config);
+  const secretFields: string[] = [];
+  for (const k of SECRET_KEYS) {
+    if (config[k] !== undefined && config[k] !== null && config[k] !== "") secretFields.push(k);
+    delete config[k];
+  }
   return {
     id: r.id,
     domainId: r.domainId,
     channel: r.channel,
     enabled: r.enabled,
-    config: parseConfig(r.config),
+    config,
+    secretFields,
     // v0.5 timezone fix: the row stores `created_at` / `updated_at`
     // as `YYYY-MM-DD HH:MM:SS` UTC. Rewrite on the way out so the
     // frontend doesn't show "Created 2h ago" the moment the row is
@@ -512,4 +552,3 @@ function rowToJson(r: typeof alertChannels.$inferSelect) {
   };
 }
 
-export const channelsRouter = createChannelsRouter();

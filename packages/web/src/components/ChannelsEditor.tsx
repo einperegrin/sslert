@@ -240,8 +240,10 @@ function describeConfig(c: AlertChannel): string {
   switch (c.channel) {
     case "email":
       return getStr("to") ? `→ ${getStr("to")}` : "default recipient";
-    case "webhook":
-      return getStr("url") ? `→ ${getStr("url")}` : "no URL";
+    case "webhook": {
+      const signed = c.secretFields?.includes("secret") ? " (signed)" : "";
+      return getStr("url") ? `→ ${getStr("url")}${signed}` : "no URL";
+    }
     case "telegram":
       return getStr("chatId") ? `chat ${getStr("chatId")}` : "no chat id";
     case "slack":

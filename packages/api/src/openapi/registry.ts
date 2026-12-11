@@ -8,8 +8,6 @@
  */
 import {
   extendZodWithOpenApi,
-} from "@hono/zod-openapi";
-import {
   OpenAPIRegistry,
   OpenApiGeneratorV31,
 } from "@asteasolutions/zod-to-openapi";

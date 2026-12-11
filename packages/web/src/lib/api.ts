@@ -85,6 +85,8 @@ export interface AlertChannel {
   channel: "email" | "webhook" | "telegram" | "slack" | "ntfy";
   enabled: boolean;
   config: Record<string, unknown>;
+  /** Write-only credential fields that are set (their values are never returned). */
+  secretFields?: Array<"secret" | "botToken">;
   createdAt: string;
   updatedAt: string;
 }

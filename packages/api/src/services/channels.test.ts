@@ -119,7 +119,9 @@ describe("alert channel senders", () => {
       const body = received!.body;
       const sigHeader = received!.headers["x-sslert-signature"];
       const tsHeader = received!.headers["x-sslert-timestamp"];
-      const expected = "sha256=" + createHmac("sha256", secret).update(body).digest("hex");
+      // Signed message is `<timestamp>.<body>` (replay protection).
+      const expected =
+        "sha256=" + createHmac("sha256", secret).update(`${tsHeader}.${body}`).digest("hex");
       expect(typeof sigHeader).toBe("string");
       expect(sigHeader).toBe(expected);
       // Timestamp is unix seconds, integer, roughly now.
@@ -127,6 +129,27 @@ describe("alert channel senders", () => {
       const ts = parseInt(tsHeader as string, 10);
       const now = Math.floor(Date.now() / 1000);
       expect(Math.abs(now - ts)).toBeLessThan(10);
+    });
+
+    it("does not follow redirects (SSRF via 3xx Location)", async () => {
+      const redirector = createServer((_req, res) => {
+        res.writeHead(302, { Location: url });
+        res.end();
+      });
+      await new Promise<void>((resolve) => redirector.listen(0, "127.0.0.1", resolve));
+      const addr = redirector.address();
+      if (typeof addr !== "object" || !addr) throw new Error("no address");
+      try {
+        const r = await getChannelSender("webhook").send(
+          { subject: "s", text: "t", level: "warning", hostname: "h", daysRemaining: 5, source: "cert" },
+          { url: `http://127.0.0.1:${addr.port}/redirect` },
+          process.env
+        );
+        expect(r.error).toMatch(/redirect/i);
+        expect(received).toBeNull(); // the redirect target was never hit
+      } finally {
+        await new Promise<void>((resolve) => redirector.close(() => resolve()));
+      }
     });
 
     it("does NOT add signature headers when secret is absent", async () => {

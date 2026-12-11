@@ -75,9 +75,9 @@ describe("Prometheus metrics — v0.4 additions", () => {
     __resetRateLimiterForTests();
 
     // 3 requests; the third should hit the limit and bump the counter.
-    await app.request("/api/probe", { headers: { "x-forwarded-for": "10.0.0.1" } });
-    await app.request("/api/probe", { headers: { "x-forwarded-for": "10.0.0.1" } });
-    const third = await app.request("/api/probe", { headers: { "x-forwarded-for": "10.0.0.1" } });
+    await app.request("/api/probe", { headers: { "x-real-ip": "10.0.0.1" } });
+    await app.request("/api/probe", { headers: { "x-real-ip": "10.0.0.1" } });
+    const third = await app.request("/api/probe", { headers: { "x-real-ip": "10.0.0.1" } });
     expect(third.status).toBe(429);
 
     const text = await metricsText();

@@ -6,7 +6,7 @@
  *  - in-memory rate limiter (under limit passes, over limit returns 429 with Retry-After)
  *  - audit log writes from real CRUD endpoints
  */
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { createApp } from "./index.js";
 import { createInMemoryDb, type DB } from "./db/index.js";
@@ -17,6 +17,9 @@ import {
   __resetRateLimiterForTests,
   createRateLimitMiddleware,
 } from "./middleware/rate-limit.js";
+
+// Unit tests must not depend on real DNS.
+vi.mock("node:dns/promises", () => import("./test/fake-dns.js"));
 
 function makeApp(): { app: ReturnType<typeof createApp>; db: DB } {
   const { db, sqlite } = createInMemoryDb();
@@ -99,7 +102,7 @@ describe("v0.3 /metrics endpoint", () => {
     expect(text).toContain("process_cpu_user_seconds_total");
     // SSLert custom metrics are registered.
     expect(text).toContain("sslert_checks_total");
-    expect(text).toContain("sslert_db_query_duration_seconds");
+    expect(text).toContain("sslert_http_request_duration_seconds");
   });
 
   it("refreshes domain / token gauges from the DB", async () => {
@@ -133,7 +136,7 @@ describe("v0.3 rate limiter", () => {
     app.use("/api/*", createRateLimitMiddleware());
     app.get("/api/probe", (c) => c.json({ ok: true }));
     const call = () =>
-      app.request("/api/probe", { headers: { "x-forwarded-for": "1.2.3.4" } });
+      app.request("/api/probe", { headers: { "x-real-ip": "1.2.3.4" } });
     const r1 = await call();
     const r2 = await call();
     const r3 = await call();
@@ -155,13 +158,88 @@ describe("v0.3 rate limiter", () => {
     app.use("/api/*", createRateLimitMiddleware());
     app.get("/api/probe", (c) => c.json({ ok: true }));
     const a = await app.request("/api/probe", {
-      headers: { "x-forwarded-for": "1.1.1.1" },
+      headers: { "x-real-ip": "1.1.1.1" },
     });
     const b = await app.request("/api/probe", {
-      headers: { "x-forwarded-for": "2.2.2.2" },
+      headers: { "x-real-ip": "2.2.2.2" },
     });
     expect(a.status).toBe(200);
     expect(b.status).toBe(200);
+  });
+});
+
+describe("rate limiter hardening", () => {
+  it("a rotating, client-supplied X-Forwarded-For does not bypass the limit", async () => {
+    process.env.RATE_LIMIT_PER_MINUTE = "2";
+    __resetRateLimiterForTests();
+    const app = new Hono();
+    app.use("/api/*", createRateLimitMiddleware());
+    app.get("/api/probe", (c) => c.json({ ok: true }));
+    const statuses: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      const r = await app.request("/api/probe", {
+        // What nginx forwards: client-chosen value first, real peer last.
+        headers: { "x-forwarded-for": `6.6.6.${i}, 9.9.9.9`, "x-real-ip": "9.9.9.9" },
+      });
+      statuses.push(r.status);
+    }
+    expect(statuses).toEqual([200, 200, 429, 429]);
+  });
+
+  it("labels http_requests_total with the matched route template", async () => {
+    process.env.RATE_LIMIT_PER_MINUTE = "100";
+    __resetRateLimiterForTests();
+    const app = new Hono();
+    app.use("/api/*", createRateLimitMiddleware());
+    const sub = new Hono();
+    sub.get("/:id", (c) => c.json({ ok: true }));
+    app.route("/api/widgets", sub);
+    await app.request("/api/widgets/42", { headers: { "x-real-ip": "5.5.5.5" } });
+    const { registry } = await import("./lib/metrics.js");
+    const text = await registry.metrics();
+    expect(text).toMatch(/sslert_http_requests_total\{[^}]*path="\/api\/widgets\/:id"[^}]*\} 1/);
+  });
+});
+
+describe("rate limiter client IP resolution", () => {
+  const peer = (remoteAddress: string) => ({ incoming: { socket: { remoteAddress } } });
+  async function keyFor(headers: Record<string, string>, remote?: string) {
+    const { clientIp } = await import("./middleware/rate-limit.js");
+    const app = new Hono();
+    let ip = "";
+    app.get("/ip", (c) => {
+      ip = clientIp(c);
+      return c.text("ok");
+    });
+    await app.request("/ip", { headers }, remote ? peer(remote) : undefined);
+    return ip;
+  }
+
+  afterEach(() => {
+    delete process.env.TRUSTED_PROXIES;
+  });
+
+  it("a public socket peer is the client; forwarding headers are ignored", async () => {
+    expect(await keyFor({ "x-forwarded-for": "1.1.1.1", "x-real-ip": "2.2.2.2" }, "8.8.8.8")).toBe("8.8.8.8");
+  });
+
+  it("behind an extra proxy (Traefik -> nginx -> api) the real client is found", async () => {
+    // client 203.0.113.9 -> traefik 172.18.0.5 -> nginx 172.18.0.6 -> api
+    expect(
+      await keyFor({ "x-forwarded-for": "6.6.6.6, 203.0.113.9, 172.18.0.5" }, "172.18.0.6")
+    ).toBe("203.0.113.9");
+  });
+
+  it("TRUSTED_PROXIES=loopback stops trusting forwarding headers from private peers", async () => {
+    process.env.TRUSTED_PROXIES = "loopback";
+    expect(await keyFor({ "x-real-ip": "1.1.1.1", "x-forwarded-for": "1.1.1.1" }, "192.168.1.50")).toBe(
+      "192.168.1.50"
+    );
+  });
+
+  it("accepts explicit CIDRs", async () => {
+    process.env.TRUSTED_PROXIES = "loopback,100.64.0.0/10";
+    expect(await keyFor({ "x-forwarded-for": "198.51.100.7" }, "100.64.3.4")).toBe("198.51.100.7");
   });
 });
 

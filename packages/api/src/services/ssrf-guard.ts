@@ -33,14 +33,14 @@ const IPV4_PRIVATE_PREFIXES: readonly RegExp[] = [
   /^25[0-5]\./,                             // 240.0.0.0/4 reserved
 ];
 
-function isPrivateIPv4(ip: string): boolean {
+export function isPrivateIPv4(ip: string): boolean {
   for (const re of IPV4_PRIVATE_PREFIXES) {
     if (re.test(ip)) return true;
   }
   return false;
 }
 
-function isPrivateIPv6(ip: string): boolean {
+export function isPrivateIPv6(ip: string): boolean {
   const lower = ip.toLowerCase().split("%")[0]!; // strip zone-id if any
   // IPv4-mapped IPv6 (::ffff:1.2.3.4) — the OS routes these to the
   // embedded IPv4, so the IPv4 guard must run on the unmapped octets.

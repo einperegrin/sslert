@@ -6,6 +6,8 @@ import { join } from "node:path";
 
 export interface TlsTestServer {
   port: number;
+  /** The leaf certificate PEM — pass as `ca` to trust this server. */
+  cert: string;
   close(): Promise<void>;
 }
 
@@ -103,6 +105,7 @@ export async function startTlsTestServer(opts: {
   }
   return {
     port: addr.port,
+    cert,
     close: () =>
       new Promise<void>((resolve, reject) =>
         server.close((err) => (err ? reject(err) : resolve()))

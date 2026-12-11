@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, or, sql } from "drizzle-orm";
 import { type DB, getDb } from "../db/index.js";
 import { alertChannels, alerts, checks, domains, type AlertChannel } from "../db/schema.js";
 import {
@@ -9,7 +9,7 @@ import {
 import { logger } from "./logger.js";
 import { recordAlertOutcome } from "../lib/metrics.js";
 
-export type AlertLevel = "warning" | "urgent" | "critical" | "emergency";
+export type AlertLevel = "warning" | "urgent" | "critical" | "emergency" | "check_failed";
 export type AlertSource = "cert" | "domain";
 
 export interface AlertLevelInfo {
@@ -24,6 +24,9 @@ const ALERT_LEVELS: AlertLevelInfo[] = [
   { level: "urgent", subject: "Expires in 7 days", threshold: 7 },
   { level: "warning", subject: "Expires in 30 days", threshold: 30 },
 ];
+
+/** Minimum delay before retrying a failed/skipped delivery. */
+const FAILED_RETRY_BACKOFF_MS = 60 * 60 * 1000;
 
 const SUBJECT_PREFIX_CERT = "[SSLert]";
 const SUBJECT_PREFIX_DOMAIN = "[SSLert Domain]";
@@ -43,6 +46,21 @@ function sqliteNowOffset(offsetMs: number): string {
     .replace("T", " ")
     .replace(/\.\d{3}Z$/, "");
 }
+
+/**
+ * Level used when a check fails for a reason other than expiry:
+ * untrusted chain, hostname mismatch, not-yet-valid, unreachable host,
+ * DNS failure… Without it such domains never alerted, because the
+ * expiry thresholds only look at `daysRemaining`.
+ */
+const CHECK_FAILED_LEVEL: AlertLevelInfo = {
+  level: "check_failed",
+  subject: "CHECK FAILED",
+  threshold: 0,
+};
+
+/** Errors already covered by the expiry thresholds. */
+const EXPIRY_ERRORS = new Set(["cert_expired"]);
 
 export function determineAlertLevel(daysRemaining: number | null | undefined): AlertLevelInfo | null {
   if (daysRemaining === null || daysRemaining === undefined) return null;
@@ -66,6 +84,8 @@ export interface ProcessCheckAlertInput {
   checkId: number;
   domainId: number;
   certDaysRemaining: number | null;
+  /** Error code of the cert check (`checks.error`), if it failed. */
+  certError?: string | null;
   domainDaysRemaining: number | null;
   db?: DB;
 }
@@ -93,7 +113,8 @@ function recordAlertAttempt(
     domainId: number;
     source: AlertSource;
     channel: ChannelName;
-    level: AlertLevel;
+    /** Stored level — `check_failed:<code>` for check failures. */
+    level: string;
     dedupWindowHours: number;
   }
 ): boolean {
@@ -104,6 +125,7 @@ function recordAlertAttempt(
   // the cutoff the same way the column stores it. (Copilot review:
   // alerter.ts:84.)
   const cutoff = sqliteNowOffset(-input.dedupWindowHours * 3600 * 1000);
+  const retryCutoff = sqliteNowOffset(-FAILED_RETRY_BACKOFF_MS);
   const recent = db
     .select({ id: alerts.id })
     .from(alerts)
@@ -113,7 +135,16 @@ function recordAlertAttempt(
         eq(alerts.source, input.source),
         eq(alerts.channel, input.channel),
         eq(alerts.level, input.level),
-        gte(alerts.createdAt, cutoff)
+        or(
+          // A real (or in-flight) dispatch opens the full dedup window.
+          // `deduped` rows are not counted (they made the window slide
+          // forever).
+          and(inArray(alerts.status, ["sent", "pending"]), gte(alerts.createdAt, cutoff)),
+          // A failed/skipped attempt is retried, but at most once per
+          // backoff period, so a dead or misconfigured channel cannot
+          // add a row on every tick.
+          and(inArray(alerts.status, ["failed", "skipped"]), gte(alerts.createdAt, retryCutoff))
+        )
       )
     )
     .limit(1)
@@ -161,40 +192,51 @@ function buildAlertText(
   source: AlertSource,
   domain: { hostname: string; port: number },
   level: AlertLevelInfo,
-  daysRemaining: number,
-  checkId: number
+  daysRemaining: number | null,
+  checkId: number,
+  error?: string | null
 ): string {
   const lines: string[] = [
     `SSLert ${source === "domain" ? "Domain" : "SSL"} Alert`,
     ``,
     `Domain: ${domain.hostname}:${domain.port}`,
-    source === "domain"
-      ? `Days until registration expires: ${daysRemaining}`
-      : `Days remaining: ${daysRemaining}`,
+  ];
+  if (daysRemaining !== null) {
+    lines.push(
+      source === "domain"
+        ? `Days until registration expires: ${daysRemaining}`
+        : `Days remaining: ${daysRemaining}`
+    );
+  }
+  if (error) lines.push(`Error: ${error}`);
+  lines.push(
     `Status: ${level.subject}`,
     ``,
-    `Check #${checkId} recorded at ${new Date().toISOString()}`,
-  ];
+    `Check #${checkId} recorded at ${new Date().toISOString()}`
+  );
   return lines.join("\n");
 }
 
 function buildAlertSubject(
   source: AlertSource,
   domain: { hostname: string },
-  level: AlertLevelInfo
+  level: AlertLevelInfo,
+  error?: string | null
 ): string {
   const prefix = source === "domain" ? SUBJECT_PREFIX_DOMAIN : SUBJECT_PREFIX_CERT;
-  return `${prefix} ${domain.hostname}: ${level.subject}`;
+  const suffix = error ? ` (${error})` : "";
+  return `${prefix} ${domain.hostname}: ${level.subject}${suffix}`;
 }
 
 async function dispatchOne(
   source: AlertSource,
   domain: { hostname: string; port: number },
   level: AlertLevelInfo,
-  daysRemaining: number,
+  daysRemaining: number | null,
   checkId: number,
   domainId: number,
-  db: DB
+  db: DB,
+  error?: string | null
 ): Promise<ChannelDispatchResult[]> {
   const results: ChannelDispatchResult[] = [];
   // Build the dispatch list: per-domain channels + default email if none set.
@@ -204,8 +246,8 @@ async function dispatchOne(
   if (defaultEmail) dispatchList.push(defaultEmail);
 
   const content: AlertContent = {
-    subject: buildAlertSubject(source, domain, level),
-    text: buildAlertText(source, domain, level, daysRemaining, checkId),
+    subject: buildAlertSubject(source, domain, level, error),
+    text: buildAlertText(source, domain, level, daysRemaining, checkId, error),
     level: level.level,
     hostname: `${domain.hostname}:${domain.port}`,
     daysRemaining,
@@ -216,6 +258,10 @@ async function dispatchOne(
   // receivers doesn't stall the per-process scheduler lock for 40+
   // seconds. Each dispatch resolves its own `pendingId` and metric
   // inside its own try/catch. (v0.4.1 code-review CRITICAL.)
+  // Check failures are deduped per error code: a `timeout` alert must not
+  // hide a `hostname_mismatch` that shows up an hour later.
+  const storedLevel = error ? `${level.level}:${error}` : level.level;
+
   await Promise.allSettled(
     dispatchList.map(async (ch) => {
       const channelName = ch.channel as ChannelName;
@@ -223,7 +269,7 @@ async function dispatchOne(
         domainId,
         source,
         channel: channelName,
-        level: level.level,
+        level: storedLevel,
       };
       const claim = db.transaction((tx) => {
         const fresh = recordAlertAttempt(tx as DB, {
@@ -231,20 +277,8 @@ async function dispatchOne(
           dedupWindowHours: 24,
         });
         if (!fresh) {
-          try {
-            tx.insert(alerts)
-              .values({
-                domainId,
-                checkId,
-                source,
-                channel: channelName,
-                level: level.level,
-                status: "deduped",
-              })
-              .run();
-          } catch (err) {
-            logger.error({ err }, "failed to record deduped row");
-          }
+          // No row is written for deduped attempts: one per tick per
+          // channel only bloated the table.
           return { isNew: false, pendingId: undefined as number | undefined };
         }
         let pendingId: number | undefined;
@@ -255,7 +289,7 @@ async function dispatchOne(
               checkId,
               source,
               channel: channelName,
-              level: level.level,
+              level: storedLevel,
               status: "pending",
             })
             .returning({ id: alerts.id })
@@ -294,7 +328,7 @@ async function dispatchOne(
           });
           recordAlertRow(db, {
             domainId, checkId, source,
-            channel: channelName, level: level.level,
+            channel: channelName, level: storedLevel,
             status: "skipped",
             error: `Missing required config: ${requiredKey}`,
             pendingId: claim.pendingId,
@@ -310,7 +344,7 @@ async function dispatchOne(
           checkId,
           source,
           channel: channelName,
-          level: level.level,
+          level: storedLevel,
           status: "failed",
           error: sendRes.error,
           pendingId: claim.pendingId,
@@ -322,7 +356,7 @@ async function dispatchOne(
           checkId,
           source,
           channel: channelName,
-          level: level.level,
+          level: storedLevel,
           status: "sent",
           messageId: sendRes.id,
           pendingId: claim.pendingId,
@@ -428,6 +462,23 @@ export async function processCheckAlert(
     );
   }
 
+  // Non-expiry failure (untrusted chain, hostname mismatch,
+  // unreachable…): alert on its own level so it is deduped
+  // independently of the expiry thresholds.
+  if (input.certError && !EXPIRY_ERRORS.has(input.certError)) {
+    const failed = await dispatchOne(
+      "cert",
+      { hostname: domain.hostname, port: domain.port },
+      CHECK_FAILED_LEVEL,
+      input.certDaysRemaining ?? null,
+      input.checkId,
+      input.domainId,
+      db,
+      input.certError
+    );
+    out.cert = [...(out.cert ?? []), ...failed];
+  }
+
   const domainLevel = determineAlertLevel(input.domainDaysRemaining);
   if (domainLevel && input.domainDaysRemaining !== null && input.domainDaysRemaining !== undefined) {
     out.domain = await dispatchOne(
@@ -454,8 +505,7 @@ export async function runAlertForCheck(
   return out.cert;
 }
 
-export function recentAlertsForDomain(domainId: number, limit = 20) {
-  const db = getDb();
+export function recentAlertsForDomain(domainId: number, limit = 20, db: DB = getDb()) {
   return db
     .select()
     .from(alerts)
@@ -465,8 +515,7 @@ export function recentAlertsForDomain(domainId: number, limit = 20) {
     .all();
 }
 
-export function recentAlerts(limit = 20) {
-  const db = getDb();
+export function recentAlerts(limit = 20, db: DB = getDb()) {
   return db
     .select({
       alert: alerts,

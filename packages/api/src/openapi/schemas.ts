@@ -81,14 +81,13 @@ export const checkSchema = z
 
 export const channelConfigSchema = z
   .object({
-    url: z.string().url().optional(),
+    url: z.url().optional(),
     to: z.string().optional(),
     from: z.string().optional(),
-    botToken: z.string().optional(),
     chatId: z.union([z.string(), z.number()]).optional(),
     topic: z.string().optional(),
     server: z.string().optional(),
-    secret: z.string().optional(),
+    // `botToken` / `secret` are write-only and never returned.
   })
   .openapi("ChannelConfig");
 
@@ -99,6 +98,9 @@ export const channelSchema = z
     channel: z.enum(["email", "webhook", "telegram", "slack", "ntfy"]),
     enabled: z.boolean(),
     config: channelConfigSchema,
+    secretFields: z
+      .array(z.enum(["secret", "botToken"]))
+      .describe("Write-only credential fields that are set on this channel"),
     createdAt: z.string().optional(),
     updatedAt: z.string().optional(),
   })

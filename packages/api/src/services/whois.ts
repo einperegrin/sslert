@@ -11,6 +11,7 @@
  */
 
 import { createConnection } from "node:net";
+import { getDomain } from "tldts";
 import { isPrivateAddress } from "./ssrf-guard.js";
 
 export interface DomainExpiryResult {
@@ -276,7 +277,26 @@ async function lookupWhoisFallback(hostname: string): Promise<DomainExpiryResult
  * Resolve a domain's registration expiry. RDAP first, plain WHOIS fallback.
  * Always returns a result — failures populate `error` rather than throwing.
  */
-export async function lookupDomainExpiry(hostname: string): Promise<DomainExpiryResult> {
+/**
+ * The registrable domain for a monitored hostname, per the Public
+ * Suffix List: `api.example.co.uk` → `example.co.uk`. RDAP/WHOIS only
+ * know registered domains, so querying the full hostname failed for
+ * every subdomain. Returns null for IPs and bare public suffixes.
+ */
+export function registrableDomain(hostname: string): string | null {
+  return getDomain(hostname, { allowPrivateDomains: false }) ?? null;
+}
+
+export async function lookupDomainExpiry(monitoredHost: string): Promise<DomainExpiryResult> {
+  const hostname = registrableDomain(monitoredHost);
+  if (!hostname) {
+    return {
+      expiresAt: null,
+      daysRemaining: null,
+      registrar: null,
+      error: "No registrable domain (IP address or public suffix)",
+    };
+  }
   const rdap = await lookupRdap(hostname);
   if (rdap.expiresAt) return rdap;
   const whois = await lookupWhoisFallback(hostname);

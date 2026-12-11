@@ -1,13 +1,13 @@
 import { Hono } from "hono";
 import { eq, sql } from "drizzle-orm";
 import { z } from "zod";
-import { type DB, getDb } from "../db/index.js";
+import type { DB } from "../db/index.js";
 import { checks, domains } from "../db/schema.js";
 import { openApiRegistry } from "../openapi/registry.js";
 import { dashboardSchema } from "../openapi/schemas.js";
 import { toIsoString } from "../lib/datetime.js";
 
-export function createDashboardRouter(db: DB = getDb()): Hono {
+export function createDashboardRouter(db: DB): Hono {
   const app = new Hono();
 
   // Document /api/dashboard. The response shape is fully described by
@@ -163,4 +163,3 @@ export function createDashboardRouter(db: DB = getDb()): Hono {
   return app;
 }
 
-export const dashboardRouter = createDashboardRouter();

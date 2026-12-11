@@ -1,3 +1,4 @@
+import type { LookupFunction } from "node:net";
 import { eq } from "drizzle-orm";
 import { getDb, type DB } from "../db/index.js";
 import { checks, domains } from "../db/schema.js";
@@ -5,6 +6,7 @@ import { checkSSL } from "./checker.js";
 import { processCheckAlert, type ChannelDispatchResult } from "./alerter.js";
 import { lookupDomainExpiry } from "./whois.js";
 import { isPrivateAddress } from "./ssrf-guard.js";
+import { guardedLookup } from "./url-guard.js";
 import { checksTotal, checkDurationSeconds } from "../lib/metrics.js";
 import { logger } from "./logger.js";
 import { errMessage } from "./util.js";
@@ -46,7 +48,7 @@ export interface RunCheckOutcome {
 }
 
 export interface RunCheckOptions {
-  rejectUnauthorized?: boolean;
+  ca?: string | string[];
   timeoutMs?: number;
   skipWhois?: boolean;
   /**
@@ -77,8 +79,13 @@ export async function runCheckForDomain(
   let result: Awaited<ReturnType<typeof checkSSL>>;
   try {
     result = await checkSSL(hostname, port, {
-      rejectUnauthorized: options.rejectUnauthorized,
+      ca: options.ca,
       timeoutMs: options.timeoutMs,
+      // Re-check the private-address rule on the address actually used
+      // (the check above and the connect resolve DNS separately).
+      ...(process.env.ALLOW_PRIVATE_HOSTS !== "1"
+        ? { lookup: guardedLookup as unknown as LookupFunction }
+        : {}),
     });
   } catch (err) {
     // Network/SSL error → mark the check as a failure for the counter
@@ -163,6 +170,7 @@ export async function runCheckForDomain(
       checkId,
       domainId,
       certDaysRemaining: result.daysRemaining,
+      certError: result.error,
       domainDaysRemaining: whois?.daysRemaining ?? null,
       db,
     });

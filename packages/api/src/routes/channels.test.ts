@@ -1,9 +1,12 @@
 import { beforeEach, describe, expect, it, afterEach, vi } from "vitest";
 import { createInMemoryDb, type DB } from "../db/index.js";
 import { runSqlMigrations } from "../db/sqlmigrate.js";
-import { domains } from "../db/schema.js";
+import { alertChannels, domains } from "../db/schema.js";
 import Database from "better-sqlite3";
 import { createApp } from "../index.js";
+
+// Unit tests must not depend on real DNS.
+vi.mock("node:dns/promises", () => import("../test/fake-dns.js"));
 
 function makeDb(): { db: DB; sqlite: Database.Database } {
   const { db, sqlite } = createInMemoryDb();
@@ -100,9 +103,10 @@ describe("alert channels router", () => {
       }),
     });
     expect(second.status).toBe(200);
-    const body = (await second.json()) as { channel: { enabled: boolean; config: { botToken: string; chatId: string } } };
+    const body = (await second.json()) as { channel: { enabled: boolean; config: { chatId: string } } };
     expect(body.channel.enabled).toBe(false);
-    expect(body.channel.config.botToken).toBe("b");
+    expect(body.channel.config.chatId).toBe("2");
+    expect(JSON.parse(db.select().from(alertChannels).all()[0]!.config).botToken).toBe("b");
   });
 
   it("patches a channel's enabled flag", async () => {
@@ -182,9 +186,15 @@ describe("alert channels router — webhook signing secret (v0.4.0)", () => {
       }),
     });
     expect(res.status).toBe(201);
-    const body = (await res.json()) as { channel: { config: { secret: string; url: string } } };
+    const body = (await res.json()) as {
+      channel: { config: { secret?: string; url: string }; secretFields: string[] };
+    };
     expect(body.channel.config.url).toBe("https://example.com/hook");
-    expect(body.channel.config.secret).toBe("super-secret-1234567890");
+    // Write-only: never echoed back, only flagged.
+    expect(body.channel.config.secret).toBeUndefined();
+    expect(body.channel.secretFields).toEqual(["secret"]);
+    const stored = db.select().from(alertChannels).all()[0]!;
+    expect(JSON.parse(stored.config).secret).toBe("super-secret-1234567890");
   });
 
   it("rejects a secret shorter than 16 chars with 400", async () => {
@@ -247,11 +257,14 @@ describe("alert channels router — webhook signing secret (v0.4.0)", () => {
     );
     expect(patch.status).toBe(200);
     const body = (await patch.json()) as {
-      channel: { enabled: boolean; config: { secret: string; url: string } };
+      channel: { enabled: boolean; secretFields: string[] };
     };
     expect(body.channel.enabled).toBe(false);
     // Secret is preserved.
-    expect(body.channel.config.secret).toBe("super-secret-1234567890");
+    expect(body.channel.secretFields).toEqual(["secret"]);
+    expect(JSON.parse(db.select().from(alertChannels).all()[0]!.config).secret).toBe(
+      "super-secret-1234567890"
+    );
   });
 
   it("PATCH with config that omits secret preserves the existing secret (partial update)", async () => {
@@ -280,12 +293,47 @@ describe("alert channels router — webhook signing secret (v0.4.0)", () => {
     );
     expect(patch.status).toBe(200);
     const body = (await patch.json()) as {
-      channel: { config: { secret: string; url: string } };
+      channel: { config: { url: string }; secretFields: string[] };
     };
     expect(body.channel.config.url).toBe("https://example.com/hook2");
-    // Secret preserved by partial-update semantics: client must explicitly
-    // send `secret: null` to clear it (intentionally limited in v0.4.0 —
-    // see PR body).
+    // Secret preserved by partial-update semantics.
+    expect(body.channel.secretFields).toEqual(["secret"]);
+
+    // An explicit `secret: null` clears it.
+    const clear = await app.request(
+      `/api/domains/${d.id}/channels/${created.channel.id}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ config: { secret: null } }),
+      }
+    );
+    const cleared = (await clear.json()) as {
+      channel: { config: { url: string }; secretFields: string[] };
+    };
+    expect(cleared.channel.secretFields).toEqual([]);
+    expect(cleared.channel.config.url).toBe("https://example.com/hook2");
+  });
+
+  it("never echoes a Telegram botToken, and an upsert without it keeps the stored one", async () => {
+    const d = seedDomain(db);
+    const first = await app.request(`/api/domains/${d.id}/channels`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ channel: "telegram", config: { botToken: "123:abc", chatId: "42" } }),
+    });
+    const created = (await first.json()) as { channel: { config: Record<string, unknown> } };
+    expect(created.channel.config.botToken).toBeUndefined();
+    const list = await app.request(`/api/domains/${d.id}/channels`);
+    expect(JSON.stringify(await list.json())).not.toContain("123:abc");
+
+    await app.request(`/api/domains/${d.id}/channels`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ channel: "telegram", config: { chatId: "43" } }),
+    });
+    const stored = JSON.parse(db.select().from(alertChannels).all()[0]!.config);
+    expect(stored).toEqual({ botToken: "123:abc", chatId: "43" });
   });
 });
 

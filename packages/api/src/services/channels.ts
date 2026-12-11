@@ -15,7 +15,7 @@
  * single chokepoint for H-1. The channels route also validates URLs at
  * write time so misconfig is caught at save, not at alert.
  */
-import { validateWebhookUrl } from "./url-guard.js";
+import { safeFetch, validateWebhookUrl } from "./url-guard.js";
 import { logger } from "./logger.js";
 import { createHmac } from "node:crypto";
 
@@ -108,13 +108,18 @@ class WebhookSender implements AlertChannelSender {
       : null;
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (secret) {
-      const signature = "sha256=" + createHmac("sha256", secret).update(body).digest("hex");
+      // The timestamp is part of the signed message (`<ts>.<body>`, the
+      // same scheme Stripe/Slack use) so a receiver that rejects stale
+      // timestamps actually gets replay protection. Signing only the body
+      // let an attacker re-send a captured payload with a fresh header.
       const timestamp = Math.floor(Date.now() / 1000).toString();
+      const signature =
+        "sha256=" + createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex");
       headers["X-SSLert-Signature"] = signature;
       headers["X-SSLert-Timestamp"] = timestamp;
     }
     try {
-      const res = await fetch(url, {
+      const res = await safeFetch(url, {
         method: "POST",
         headers,
         body,
@@ -196,7 +201,7 @@ class SlackSender implements AlertChannelSender {
       text: `${emoji} *${content.subject}*\n\`${content.hostname}\`\n${content.text}`,
     };
     try {
-      const res = await fetch(url, {
+      const res = await safeFetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -230,10 +235,15 @@ class NtfySender implements AlertChannelSender {
     // can self-host — the guard ensures we never POST to a private target.
     const v = await validateWebhookUrl(url);
     if (!v.ok) return { error: v.error ?? "Invalid ntfy URL" };
-    const priority = content.level === "emergency" || content.level === "critical" ? "5" : "3";
+    const priority =
+      content.level === "emergency" || content.level === "critical"
+        ? "5"
+        : content.level === "check_failed"
+          ? "4"
+          : "3";
     const tags = content.source === "domain" ? "globe_with_meridians,rotating_light" : "lock,rotating_light";
     try {
-      const res = await fetch(url, {
+      const res = await safeFetch(url, {
         method: "POST",
         headers: {
           "Title": content.subject,
