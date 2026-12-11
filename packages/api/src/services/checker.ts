@@ -1,3 +1,4 @@
+import type { LookupFunction } from "node:net";
 import { connect, type PeerCertificate } from "node:tls";
 
 export type CheckResult =
@@ -36,11 +37,18 @@ export type CheckResult =
 export interface CheckOptions {
   timeoutMs?: number;
   /**
-   * Extra trust anchors (PEM). When set, REPLACES Node's default root
-   * store for this connection — intended for tests and for operators
-   * monitoring hosts signed by a private CA.
+   * Trust anchors (PEM). When set, REPLACES Node's default root store
+   * for this connection — used by tests. Operators monitoring hosts
+   * signed by a private CA should set `NODE_EXTRA_CA_CERTS`, which adds
+   * to the default store.
    */
   ca?: string | string[];
+  /**
+   * DNS lookup used for the connection. The runner passes the SSRF-
+   * guarded lookup so the private-address check also applies to the
+   * address actually connected to (DNS-rebinding defence).
+   */
+  lookup?: LookupFunction;
 }
 
 function computeDaysRemaining(notAfter: Date): number {
@@ -69,6 +77,7 @@ function classifyError(err: unknown): string {
   const code = typeof e.code === "string" ? e.code : "";
   const msg = typeof e.message === "string" ? e.message : "";
   if (code === "ENOTFOUND") return "dns_not_found";
+  if (code === "ESSRF") return "private_address";
   if (code === "ECONNREFUSED") return "connection_refused";
   if (code === "ETIMEDOUT" || code === "ESOCKETTIMEDOUT") return "tls_timeout";
   if (code === "ECONNRESET") return "connection_reset";
@@ -171,6 +180,7 @@ export function checkSSL(
         // `socket.authorized` afterwards.
         rejectUnauthorized: false,
         ...(opts.ca ? { ca: opts.ca } : {}),
+        ...(opts.lookup ? { lookup: opts.lookup } : {}),
       },
       () => {
         try {

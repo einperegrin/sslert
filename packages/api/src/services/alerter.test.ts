@@ -455,7 +455,7 @@ describe("alert dispatch (multi-channel + dedup)", () => {
     return { domainId: domain.id, checkId: check.id };
   }
 
-  it("a failed send does not suppress the retry on the next tick", async () => {
+  it("a failed send is retried after the backoff, not suppressed for 24h", async () => {
     const { domainId, checkId } = seedDomainAndCheck("retry.example", 5);
     channelErrors.email = { error: "resend down" };
     const first = await processCheckAlert({
@@ -463,11 +463,38 @@ describe("alert dispatch (multi-channel + dedup)", () => {
     });
     expect(first.cert?.[0]?.status).toBe("failed");
 
+    // Within the backoff window the dead channel is not hammered: no new row.
     channelErrors.email = null;
     const second = await processCheckAlert({
       checkId, domainId, certDaysRemaining: 5, domainDaysRemaining: null, db,
     });
-    expect(second.cert?.[0]?.status).toBe("sent");
+    expect(second.cert?.[0]?.status).toBe("deduped");
+    expect(db.select().from(alerts).all()).toHaveLength(1);
+
+    // Once the failed attempt is older than the backoff, it is retried.
+    sqlite
+      .prepare("UPDATE alerts SET created_at = datetime('now', '-2 hours')")
+      .run();
+    const third = await processCheckAlert({
+      checkId, domainId, certDaysRemaining: 5, domainDaysRemaining: null, db,
+    });
+    expect(third.cert?.[0]?.status).toBe("sent");
+  });
+
+  it("check failures are deduped per error code", async () => {
+    const { domainId, checkId } = seedDomainAndCheck("codes.example", 80);
+    const run = (certError: string) =>
+      processCheckAlert({
+        checkId, domainId, certDaysRemaining: 80, certError, domainDaysRemaining: null, db,
+      });
+    expect((await run("tls_timeout")).cert?.[0]?.status).toBe("sent");
+    expect((await run("tls_timeout")).cert?.[0]?.status).toBe("deduped");
+    // A different failure an hour later must not be hidden by the first.
+    expect((await run("hostname_mismatch")).cert?.[0]?.status).toBe("sent");
+    const levels = db.select().from(alerts).all().map((r) => r.level);
+    expect(levels).toEqual(["check_failed:tls_timeout", "check_failed:hostname_mismatch"]);
+    // The payload level stays the generic one.
+    expect(sentByChannel.email.map((m) => m.content.level)).toEqual(["check_failed", "check_failed"]);
   });
 
   it("the dedup window does not slide: re-alerts 24h after the last real send", async () => {

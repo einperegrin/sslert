@@ -94,3 +94,16 @@ describe("checkSSL", () => {
     expect(r.issuer).toBeNull();
   }, 10000);
 });
+
+describe("checkSSL with a guarded lookup", () => {
+  it("refuses to connect when the name resolves to a private address at connect time", async () => {
+    delete process.env.ALLOW_PRIVATE_HOSTS;
+    const { guardedLookup } = await import("./url-guard.js");
+    const r = await checkSSL("localhost", 443, {
+      timeoutMs: 3000,
+      lookup: guardedLookup as never,
+    });
+    expect(r.valid).toBe(false);
+    expect(r.error).toBe("private_address");
+  }, 10000);
+});

@@ -77,7 +77,7 @@ type LookupCallback = (
   family?: number
 ) => void;
 
-function guardedLookup(
+export function guardedLookup(
   hostname: string,
   options: { all?: boolean; family?: number } | number | LookupCallback,
   maybeCallback?: LookupCallback

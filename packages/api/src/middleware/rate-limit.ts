@@ -3,14 +3,9 @@
  *
  * Uses `rate-limiter-flexible`'s in-memory backend — single-instance
  * self-hosted, so we don't need a distributed store. The limiter is
- * keyed by client IP (see `clientIp`): the socket peer address, or —
- * only when that peer is a loopback/private address, i.e. our own
- * nginx — the `X-Real-IP` header nginx sets from `$remote_addr`.
- *
- * The leftmost `X-Forwarded-For` entry is NOT used: nginx appends to
- * that header (`$proxy_add_x_forwarded_for`), so its leftmost value is
- * whatever the client sent and a rotating fake value bypassed the
- * limiter entirely.
+ * keyed by client IP (see `clientIp`): the first untrusted address
+ * when walking from the socket peer back through `X-Forwarded-For`,
+ * with the trusted proxies configured by `TRUSTED_PROXIES`.
  *
  * Defaults: 100 req/min per IP. Configurable via
  * `RATE_LIMIT_PER_MINUTE` env var. The /health/* and /metrics paths
@@ -27,6 +22,7 @@
  */
 import type { Context, MiddlewareHandler } from "hono";
 import { getConnInfo } from "@hono/node-server/conninfo";
+import { BlockList, isIP, isIPv6 } from "node:net";
 import { RateLimiterMemory } from "rate-limiter-flexible";
 import { logger } from "../services/logger.js";
 import {
@@ -61,29 +57,62 @@ export function __resetRateLimiterForTests(): void {
   limiter = null;
 }
 
-/** Loopback / RFC 1918 / ULA peers — i.e. a reverse proxy we run ourselves. */
-function isTrustedProxyPeer(addr: string): boolean {
-  const a = addr.toLowerCase().replace(/^::ffff:/, "");
-  return (
-    a === "::1" ||
-    /^127\./.test(a) ||
-    /^10\./.test(a) ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(a) ||
-    /^192\.168\./.test(a) ||
-    a.startsWith("fc") ||
-    a.startsWith("fd")
-  );
+/**
+ * Trusted reverse proxies, from `TRUSTED_PROXIES` (comma-separated):
+ * `loopback`, `private` (RFC 1918 + ULA + CGNAT-free link-local), single
+ * IPs, or CIDRs (`10.1.0.0/16`, `fd00::/8`). Default `loopback,private`
+ * fits both bundled deployments: nginx in the same container (loopback)
+ * and nginx on the compose network (private). Set it to `loopback` (or
+ * an explicit list) when the API port is reachable from untrusted
+ * private networks.
+ */
+function buildTrustedProxies(spec: string): BlockList {
+  const list = new BlockList();
+  for (const raw of spec.split(",")) {
+    const token = raw.trim().toLowerCase();
+    if (!token) continue;
+    if (token === "loopback") {
+      list.addSubnet("127.0.0.0", 8, "ipv4");
+      list.addAddress("::1", "ipv6");
+    } else if (token === "private") {
+      list.addSubnet("10.0.0.0", 8, "ipv4");
+      list.addSubnet("172.16.0.0", 12, "ipv4");
+      list.addSubnet("192.168.0.0", 16, "ipv4");
+      list.addSubnet("fc00::", 7, "ipv6");
+    } else if (token.includes("/")) {
+      const [addr, bits] = token.split("/");
+      const type = isIPv6(addr!) ? "ipv6" : "ipv4";
+      if (isIP(addr!)) list.addSubnet(addr!, Number(bits), type);
+    } else if (isIP(token)) {
+      list.addAddress(token, isIPv6(token) ? "ipv6" : "ipv4");
+    } else {
+      logger.warn({ token }, "TRUSTED_PROXIES: ignoring unrecognised entry");
+    }
+  }
+  return list;
+}
+
+let trusted: { spec: string; list: BlockList } | null = null;
+function isTrustedProxy(addr: string): boolean {
+  const spec = process.env.TRUSTED_PROXIES ?? "loopback,private";
+  if (!trusted || trusted.spec !== spec) trusted = { spec, list: buildTrustedProxies(spec) };
+  const a = addr.replace(/^::ffff:/i, "");
+  if (!isIP(a)) return false;
+  return trusted.list.check(a, isIPv6(a) ? "ipv6" : "ipv4");
 }
 
 /**
  * Extract the client IP used as the rate-limit key.
  *
- * - Socket peer is public → that is the client; proxy headers are
- *   ignored (they would be client-controlled).
- * - Socket peer is loopback/private → we are behind the bundled nginx,
- *   which overwrites `X-Real-IP` with `$remote_addr`; trust it.
- * - No socket info (e.g. `app.request()` in tests) → `X-Real-IP` or
- *   "unknown".
+ * Start from the socket peer and walk `X-Forwarded-For` from the RIGHT,
+ * skipping trusted proxies: each proxy appends the address it received
+ * the request from, so the first untrusted hop is the real client. Any
+ * values a client prepends itself sit to the left of that hop and are
+ * never reached. (The leftmost-entry approach let a client choose its
+ * own key and bypass the limit.)
+ *
+ * Without socket info (`app.request()` in tests) the walk starts as if
+ * the peer were a trusted proxy.
  */
 export function clientIp(c: Context): string {
   let peer: string | undefined;
@@ -92,9 +121,20 @@ export function clientIp(c: Context): string {
   } catch {
     peer = undefined;
   }
-  const xri = c.req.header("x-real-ip")?.trim();
-  if (peer && !isTrustedProxyPeer(peer)) return peer;
-  return xri || peer || "unknown";
+  if (peer && !isTrustedProxy(peer)) return peer;
+
+  const hops = (c.req.header("x-forwarded-for") ?? "")
+    .split(",")
+    .map((h) => h.trim())
+    .filter(Boolean);
+  let candidate: string | undefined;
+  for (let i = hops.length - 1; i >= 0; i--) {
+    candidate = hops[i];
+    if (!isTrustedProxy(candidate!)) return candidate!;
+  }
+  // Every hop was trusted (or there was no XFF): use the leftmost known
+  // address, then X-Real-IP, then the peer.
+  return candidate || c.req.header("x-real-ip")?.trim() || peer || "unknown";
 }
 
 /**

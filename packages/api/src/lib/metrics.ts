@@ -82,14 +82,6 @@ export const tokensTotal = new Gauge({
   registers: [registry],
 });
 
-/** `sslert_db_query_duration_seconds{operation}` — DB query timing. */
-export const dbQueryDurationSeconds = new Histogram({
-  name: "sslert_db_query_duration_seconds",
-  help: "Duration of a DB query, labelled by operation",
-  labelNames: ["operation"] as const,
-  buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5],
-  registers: [registry],
-});
 
 /**
  * `sslert_http_request_duration_seconds{result, method}` — wall time

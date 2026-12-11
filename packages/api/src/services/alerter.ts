@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, or, sql } from "drizzle-orm";
 import { type DB, getDb } from "../db/index.js";
 import { alertChannels, alerts, checks, domains, type AlertChannel } from "../db/schema.js";
 import {
@@ -24,6 +24,9 @@ const ALERT_LEVELS: AlertLevelInfo[] = [
   { level: "urgent", subject: "Expires in 7 days", threshold: 7 },
   { level: "warning", subject: "Expires in 30 days", threshold: 30 },
 ];
+
+/** Minimum delay before retrying a failed/skipped delivery. */
+const FAILED_RETRY_BACKOFF_MS = 60 * 60 * 1000;
 
 const SUBJECT_PREFIX_CERT = "[SSLert]";
 const SUBJECT_PREFIX_DOMAIN = "[SSLert Domain]";
@@ -110,7 +113,8 @@ function recordAlertAttempt(
     domainId: number;
     source: AlertSource;
     channel: ChannelName;
-    level: AlertLevel;
+    /** Stored level — `check_failed:<code>` for check failures. */
+    level: string;
     dedupWindowHours: number;
   }
 ): boolean {
@@ -121,6 +125,7 @@ function recordAlertAttempt(
   // the cutoff the same way the column stores it. (Copilot review:
   // alerter.ts:84.)
   const cutoff = sqliteNowOffset(-input.dedupWindowHours * 3600 * 1000);
+  const retryCutoff = sqliteNowOffset(-FAILED_RETRY_BACKOFF_MS);
   const recent = db
     .select({ id: alerts.id })
     .from(alerts)
@@ -130,11 +135,16 @@ function recordAlertAttempt(
         eq(alerts.source, input.source),
         eq(alerts.channel, input.channel),
         eq(alerts.level, input.level),
-        // Only a real (or in-flight) dispatch opens the dedup window.
-        // Counting `deduped` rows made the window slide forever, and
-        // counting `failed`/`skipped` rows suppressed retries.
-        inArray(alerts.status, ["sent", "pending"]),
-        gte(alerts.createdAt, cutoff)
+        or(
+          // A real (or in-flight) dispatch opens the full dedup window.
+          // `deduped` rows are not counted (they made the window slide
+          // forever).
+          and(inArray(alerts.status, ["sent", "pending"]), gte(alerts.createdAt, cutoff)),
+          // A failed/skipped attempt is retried, but at most once per
+          // backoff period, so a dead or misconfigured channel cannot
+          // add a row on every tick.
+          and(inArray(alerts.status, ["failed", "skipped"]), gte(alerts.createdAt, retryCutoff))
+        )
       )
     )
     .limit(1)
@@ -248,6 +258,10 @@ async function dispatchOne(
   // receivers doesn't stall the per-process scheduler lock for 40+
   // seconds. Each dispatch resolves its own `pendingId` and metric
   // inside its own try/catch. (v0.4.1 code-review CRITICAL.)
+  // Check failures are deduped per error code: a `timeout` alert must not
+  // hide a `hostname_mismatch` that shows up an hour later.
+  const storedLevel = error ? `${level.level}:${error}` : level.level;
+
   await Promise.allSettled(
     dispatchList.map(async (ch) => {
       const channelName = ch.channel as ChannelName;
@@ -255,7 +269,7 @@ async function dispatchOne(
         domainId,
         source,
         channel: channelName,
-        level: level.level,
+        level: storedLevel,
       };
       const claim = db.transaction((tx) => {
         const fresh = recordAlertAttempt(tx as DB, {
@@ -275,7 +289,7 @@ async function dispatchOne(
               checkId,
               source,
               channel: channelName,
-              level: level.level,
+              level: storedLevel,
               status: "pending",
             })
             .returning({ id: alerts.id })
@@ -314,7 +328,7 @@ async function dispatchOne(
           });
           recordAlertRow(db, {
             domainId, checkId, source,
-            channel: channelName, level: level.level,
+            channel: channelName, level: storedLevel,
             status: "skipped",
             error: `Missing required config: ${requiredKey}`,
             pendingId: claim.pendingId,
@@ -330,7 +344,7 @@ async function dispatchOne(
           checkId,
           source,
           channel: channelName,
-          level: level.level,
+          level: storedLevel,
           status: "failed",
           error: sendRes.error,
           pendingId: claim.pendingId,
@@ -342,7 +356,7 @@ async function dispatchOne(
           checkId,
           source,
           channel: channelName,
-          level: level.level,
+          level: storedLevel,
           status: "sent",
           messageId: sendRes.id,
           pendingId: claim.pendingId,

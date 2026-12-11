@@ -115,11 +115,11 @@ untrusted chain or self-signed certificate (`self_signed`,
 `untrusted_chain`), hostname mismatch (`hostname_mismatch`), a
 not-yet-valid certificate, or an unreachable host (`connection_refused`,
 `dns_not_found`, timeout, …). It is deduplicated separately from the
-expiry levels.
+expiry levels and per error code.
 
 Dedup: at most one *delivered* alert per (domain, source, channel, level)
-per 24 hours. Failed deliveries do not count, so they are retried on the
-next check.
+per 24 hours. A failed or skipped delivery is retried, at most once an
+hour.
 
 ### Webhook payload
 
@@ -195,6 +195,8 @@ curl -X POST http://localhost:5173/api/domains \
 | `VITE_API_URL` | no | `http://localhost:3000` | Web → API URL (dev mode only) |
 | `LOG_LEVEL` | no | `info` | pino log level: `trace` / `debug` / `info` / `warn` / `error` / `fatal` |
 | `RATE_LIMIT_PER_MINUTE` | no | `100` | Per-IP rate limit on `/api/*` (health and metrics exempt) |
+| `TRUSTED_PROXIES` | no | `loopback,private` | Reverse proxies whose `X-Forwarded-For` is trusted when resolving the client IP for rate limiting: `loopback`, `private`, IPs or CIDRs, comma-separated. Use `loopback` if the API port is reachable from untrusted private networks. |
+| `NODE_EXTRA_CA_CERTS` | no | *unset* | Path to a PEM bundle of extra root CAs, for monitoring hosts signed by a private/internal CA (otherwise they report `untrusted_chain`). |
 | `AUDIT_LOG_RETENTION_DAYS` | no | `90` | Audit log rows older than this are pruned daily |
 | `AUTH_DISABLED` | no | *unset* | **DEV ONLY** — set to `1` to skip bearer-token auth. Never set in production. |
 | `ALLOW_PRIVATE_HOSTS` | no | *unset* | **DEV ONLY** — allows loopback/private hostnames in domain and webhook URLs. Skip in production. |
@@ -256,7 +258,6 @@ All names below are exported by `prom-client` from `packages/api/src/lib/metrics
 | `sslert_last_alert_timestamp_seconds` | Gauge | — |
 | `sslert_domains_total` | Gauge | — |
 | `sslert_tokens_total` | Gauge | — |
-| `sslert_db_query_duration_seconds` | Histogram | `operation` |
 
 Plus the full set of default Node.js process metrics (event-loop lag, GC, memory, fd count, …) from `prom-client`'s `collectDefaultMetrics()`.
 

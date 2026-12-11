@@ -13,11 +13,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   They are now `valid: false` with `self_signed` / `untrusted_chain` /
   `hostname_mismatch` errors (cert metadata is still recorded).
 - **Rate limiter bypass fixed.** The limiter keyed on the leftmost
-  `X-Forwarded-For` entry, which the client controls; it now uses the
-  socket peer, or nginx's `X-Real-IP` when the peer is the local proxy.
+  `X-Forwarded-For` entry, which the client controls; it now walks the
+  chain from the socket peer to the right-most untrusted hop. Trusted
+  proxies are configurable with `TRUSTED_PROXIES` (default
+  `loopback,private`), so an extra proxy in front of nginx works too.
 - **SSRF hardening for alert channels.** Webhook / Slack / ntfy requests
   no longer follow redirects, and the private-address check is re-applied
-  to the addresses actually connected to (DNS-rebinding defence).
+  to the addresses actually connected to (DNS-rebinding defence). TLS
+  checks use the same guarded lookup (`private_address` error).
 - **Channel credentials are write-only.** `secret` and Telegram
   `botToken` are no longer returned by the channels API (see
   `secretFields`); the synthetic default-email row no longer exposes
@@ -47,17 +50,22 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 - `check_failed` alert level: non-expiry check failures (untrusted /
-  mismatched certificate, unreachable host) now alert.
+  mismatched certificate, unreachable host) now alert. Deduplicated per
+  error code, so one failure cannot hide a different one.
+- `TRUSTED_PROXIES` env var; `NODE_EXTRA_CA_CERTS` documented for hosts
+  signed by a private CA.
 - `npm run test:network` (API workspace) for the live SSL.com checks;
   the default test run no longer needs network access.
 
 ### Fixed
 - Alert dedup window no longer slides forever (deduped attempts were
-  stored and re-armed the 24 h window on every check), and failed
-  deliveries are retried instead of being suppressed for 24 h.
+  stored and re-armed the 24 h window on every check), and failed or
+  skipped deliveries are retried hourly instead of being suppressed for
+  24 h.
 - Prometheus: `sslert_http_requests_total` is labelled with the matched
   route (was always `/api/*`); removed a request-duration middleware that
-  never ran.
+  never ran and the `sslert_db_query_duration_seconds` histogram it was
+  the only (wrong) writer of.
 - `npm run db:migrate` works again (it used drizzle-kit's migrator, which
   needs a journal this project never had).
 - Graceful shutdown is bounded (idle keep-alive connections could block

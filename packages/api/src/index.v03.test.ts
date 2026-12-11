@@ -102,7 +102,7 @@ describe("v0.3 /metrics endpoint", () => {
     expect(text).toContain("process_cpu_user_seconds_total");
     // SSLert custom metrics are registered.
     expect(text).toContain("sslert_checks_total");
-    expect(text).toContain("sslert_db_query_duration_seconds");
+    expect(text).toContain("sslert_http_request_duration_seconds");
   });
 
   it("refreshes domain / token gauges from the DB", async () => {
@@ -198,6 +198,48 @@ describe("rate limiter hardening", () => {
     const { registry } = await import("./lib/metrics.js");
     const text = await registry.metrics();
     expect(text).toMatch(/sslert_http_requests_total\{[^}]*path="\/api\/widgets\/:id"[^}]*\} 1/);
+  });
+});
+
+describe("rate limiter client IP resolution", () => {
+  const peer = (remoteAddress: string) => ({ incoming: { socket: { remoteAddress } } });
+  async function keyFor(headers: Record<string, string>, remote?: string) {
+    const { clientIp } = await import("./middleware/rate-limit.js");
+    const app = new Hono();
+    let ip = "";
+    app.get("/ip", (c) => {
+      ip = clientIp(c);
+      return c.text("ok");
+    });
+    await app.request("/ip", { headers }, remote ? peer(remote) : undefined);
+    return ip;
+  }
+
+  afterEach(() => {
+    delete process.env.TRUSTED_PROXIES;
+  });
+
+  it("a public socket peer is the client; forwarding headers are ignored", async () => {
+    expect(await keyFor({ "x-forwarded-for": "1.1.1.1", "x-real-ip": "2.2.2.2" }, "8.8.8.8")).toBe("8.8.8.8");
+  });
+
+  it("behind an extra proxy (Traefik -> nginx -> api) the real client is found", async () => {
+    // client 203.0.113.9 -> traefik 172.18.0.5 -> nginx 172.18.0.6 -> api
+    expect(
+      await keyFor({ "x-forwarded-for": "6.6.6.6, 203.0.113.9, 172.18.0.5" }, "172.18.0.6")
+    ).toBe("203.0.113.9");
+  });
+
+  it("TRUSTED_PROXIES=loopback stops trusting forwarding headers from private peers", async () => {
+    process.env.TRUSTED_PROXIES = "loopback";
+    expect(await keyFor({ "x-real-ip": "1.1.1.1", "x-forwarded-for": "1.1.1.1" }, "192.168.1.50")).toBe(
+      "192.168.1.50"
+    );
+  });
+
+  it("accepts explicit CIDRs", async () => {
+    process.env.TRUSTED_PROXIES = "loopback,100.64.0.0/10";
+    expect(await keyFor({ "x-forwarded-for": "198.51.100.7" }, "100.64.3.4")).toBe("198.51.100.7");
   });
 });
 
