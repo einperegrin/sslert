@@ -1,0 +1,45 @@
+# Production override for VDS deployment.
+#
+# This file is auto-merged by `docker compose up` (it loads
+# docker-compose.yml + docker-compose.override.yml automatically).
+# It tightens the base compose for a shared-host scenario:
+#
+#   1. Binds the web port to 127.0.0.1 only — the container is
+#      unreachable from the public internet; only the host nginx
+#      reverse proxy can reach it. This prevents direct access
+#      bypassing TLS / the host firewall.
+#
+#   2. Adds memory limits so a runaway api or nginx worker can
+#      never OOM-kill the host or a neighbouring project.
+#
+#   3. Per-container log rotation so SSLert's logs never fill the
+#      disk — without touching the global Docker daemon config (which
+#      would also affect the neighbouring project).
+#
+# If you need a different WEB_PORT (e.g. 5173 is taken by another
+# project), set it in .env — the override picks it up automatically.
+
+services:
+  api:
+    mem_limit: 512m
+    mem_reservation: 128m
+    # Prefer killing this container over critical host processes
+    # under memory pressure.
+    oom_score_adj: 500
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  web:
+    ports:
+      - "127.0.0.1:${WEB_PORT:-5173}:80"
+    mem_limit: 128m
+    mem_reservation: 32m
+    oom_score_adj: 500
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
